@@ -417,7 +417,7 @@ public class MainActivity extends Activity {
         JSONArray history=route.optJSONArray("edit_history");if(history==null)history=new JSONArray();
         JSONArray bounded=new JSONArray();
         for(int i=Math.max(0,history.length()-19);i<history.length();i++)bounded.put(history.get(i));
-        bounded.put(new JSONObject().put("stops",new JSONArray(stops.toString())).put("next",nextStop));
+        bounded.put(new JSONObject().put("stops",new JSONArray(stops.toString())).put("next",nextStop).put("legs",route.getJSONArray("legs")).put("provider",route.getString("provider")));if(!route.has("original_provider"))route.put("original_provider",route.getString("provider"));
         route.put("edit_history",bounded).put("original_legs",originalLegs(route));
     }
     private JSONObject officeLeg(JSONObject route,JSONObject a,JSONObject b)throws Exception{
@@ -431,13 +431,15 @@ public class MainActivity extends Activity {
         return draftLeg(a,b);
     }
     private boolean sameOfficePoint(JSONObject a,JSONObject b){return a.optDouble("lat")==b.optDouble("lat")&&a.optDouble("lon")==b.optDouble("lon");}
-    private void saveEdited(JSONObject route,JSONArray stops,int next)throws Exception{
+    private void saveEdited(JSONObject route,JSONArray stops,int next)throws Exception{saveEdited(route,stops,next,null,null);}
+    private void saveEdited(JSONObject route,JSONArray stops,int next,JSONArray restored,String provider)throws Exception{
+        cancelRouting();
         if(stops.length()==0)throw new Exception("Keep at least one delivery; mark the last delivery deleted instead");
         JSONArray legs=new JSONArray();List<JSONObject> nodes=new ArrayList<>();
         JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
         for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
         for(int i=0;i<nodes.size()-1;i++)legs.put(officeLeg(route,nodes.get(i),nodes.get(i+1)));
-        route.put("stops",stops).put("legs",legs);
+        route.put("stops",stops).put("legs",restored==null?legs:restored);if(provider!=null)route.put("provider",provider);updateRouteSummary(route);
         String raw=route.toString();RouteInstaller.validate(raw);
         String slot=route.getString("route");android.util.AtomicFile file=RouteInstaller.file(this,slot);
         java.io.FileOutputStream out=file.startWrite();
@@ -447,6 +449,7 @@ public class MainActivity extends Activity {
         org.maplibre.android.camera.CameraPosition camera=readyMap.getCameraPosition();boolean rotate=rotationUnlocked;
         showSavedRoute(slot);rotationUnlocked=rotate;readyMap.getUiSettings().setRotateGesturesEnabled(rotate);
         readyMap.moveCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(camera));updateCompass();saveView();
+        if(prefs().getBoolean("routing_auto",true)&&(restored==null||!completeGeometry(restored)))requestRouting();
     }
     private void modifyStop(JSONObject expected,int index,String action,String address,LatLng point,int target){
         try{
@@ -474,15 +477,104 @@ public class MainActivity extends Activity {
     private LinearLayout moveBar;
     private Button moveUp,moveDown,moveUndo;
     private final android.os.Handler moveHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final OkHttpClient routingClient=new OkHttpClient.Builder().connectTimeout(5,java.util.concurrent.TimeUnit.SECONDS).readTimeout(12,java.util.concurrent.TimeUnit.SECONDS).callTimeout(18,java.util.concurrent.TimeUnit.SECONDS).build();
+    private final android.os.Handler routingHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private volatile long routingGeneration=0;
+    private okhttp3.Call routingCall;
+    private boolean routingDestroyed=false;
+    private void cancelRouting(){
+        routingGeneration++;routingHandler.removeCallbacksAndMessages(null);
+        synchronized(routingClient){if(routingCall!=null)routingCall.cancel();routingCall=null;}
+    }
+    private boolean completeGeometry(JSONArray legs){
+        if(legs==null)return false;for(int i=0;i<legs.length();i++){JSONObject l=legs.optJSONObject(i);if(l==null||l.optBoolean("unrouted"))return false;}return true;
+    }
+    private void requestRouting(){
+        if(deliveryRoute==null||routingDestroyed)return;
+        cancelRouting();final long generation=routingGeneration;final JSONObject expected=deliveryRoute;
+        final int mode=routingMode();final String tt,here;
+        try{tt=decryptRoutingKey(prefs().getString("tomtom_key",""));here=decryptRoutingKey(prefs().getString("here_key",""));}catch(Exception e){status.setText("Routing keys unavailable");return;}
+        status.setText("Calculating route • "+ROUTING_MODES[mode]);
+        new Thread(()->{
+            String[] providers=mode==0?new String[]{"tomtom"}:mode==1?new String[]{"here"}:mode==2?new String[]{"tomtom","here"}:new String[]{"here","tomtom"};
+            String error="No routing provider available";
+            for(String provider:providers){
+                try{
+                    JSONObject result=calculateOfficeRoute(expected,provider,provider.equals("tomtom")?tt:here,generation);
+                    routingHandler.post(()->applyRouting(expected,result,generation));return;
+                }catch(Exception e){error=provider+": "+(e instanceof java.io.IOException?"Network request failed":e.getMessage());}
+            }
+            final String message=error;routingHandler.post(()->{if(generation==routingGeneration&&deliveryRoute==expected)status.setText("Routing failed • "+message);});
+        },"office-routing").start();
+    }
+    private JSONObject calculateOfficeRoute(JSONObject route,String provider,String key,long generation)throws Exception{
+        if(key.isEmpty())throw new Exception("API key missing");
+        List<JSONObject> nodes=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
+        JSONArray stops=route.getJSONArray("stops");for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
+        if(nodes.size()<2)throw new Exception("At least two route points required");
+        okhttp3.HttpUrl.Builder url;
+        if(provider.equals("tomtom")){
+            StringBuilder path=new StringBuilder();for(JSONObject n:nodes){if(path.length()>0)path.append(":");path.append(n.getDouble("lat")).append(",").append(n.getDouble("lon"));}
+            url=new okhttp3.HttpUrl.Builder().scheme("https").host("api.tomtom.com").addPathSegment("routing").addPathSegment("1").addPathSegment("calculateRoute").addPathSegment(path.toString()).addPathSegment("json").addQueryParameter("key",key).addQueryParameter("routeType","fastest").addQueryParameter("travelMode","car").addQueryParameter("computeBestOrder","false").addQueryParameter("traffic","false");
+        }else{
+            url=new okhttp3.HttpUrl.Builder().scheme("https").host("router.hereapi.com").addPathSegment("v8").addPathSegment("routes").addQueryParameter("apiKey",key).addQueryParameter("transportMode","car").addQueryParameter("routingMode","fast").addQueryParameter("return","polyline,summary");
+            for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",n.getDouble("lat")+","+n.getDouble("lon"));}
+        }
+        okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
+        synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
+        JSONObject response;
+        try(okhttp3.Response http=call.execute()){if(!http.isSuccessful())throw new Exception("HTTP "+http.code());if(http.body()==null)throw new Exception("Empty response");response=new JSONObject(http.body().string());}
+        JSONArray legs=new JSONArray();JSONObject raw=response.getJSONArray("routes").getJSONObject(0);
+        if(provider.equals("tomtom"))legs=raw.getJSONArray("legs");
+        else{
+            JSONArray sections=raw.getJSONArray("sections");
+            for(int i=0;i<sections.length();i++){JSONObject s=sections.getJSONObject(i),sum=s.getJSONObject("summary");legs.put(new JSONObject().put("points",decodeHerePolyline(s.getString("polyline"))).put("summary",new JSONObject().put("lengthInMeters",sum.getLong("length")).put("travelTimeInSeconds",sum.getLong("duration"))));}
+        }
+        if(legs.length()!=nodes.size()-1)throw new Exception("Unexpected leg count "+legs.length());
+        JSONObject result=new JSONObject(route.toString());
+        if(!result.has("original_legs"))result.put("original_legs",route.getJSONArray("legs")).put("office_stops",route.getJSONArray("stops"));
+        if(!result.has("original_provider"))result.put("original_provider",route.getString("provider"));
+        result.put("provider",provider).put("legs",legs);updateRouteSummary(result);return RouteInstaller.validate(result.toString());
+    }
+    private long hereValue(String s,int[] pos)throws Exception{
+        String alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";long value=0;int shift=0;
+        while(pos[0]<s.length()&&shift<60){int v=alphabet.indexOf(s.charAt(pos[0]++));if(v<0)throw new Exception("Invalid polyline");value|=(long)(v&31)<<shift;if((v&32)==0)return value;shift+=5;}throw new Exception("Invalid polyline");
+    }
+    private long hereSigned(String s,int[] pos)throws Exception{long v=hereValue(s,pos);return (v&1)==0?v>>>1:~(v>>>1);}
+    private JSONArray decodeHerePolyline(String s)throws Exception{
+        int[] pos={0};if(hereValue(s,pos)!=1)throw new Exception("Unsupported polyline version");long header=hereValue(s,pos);double scale=Math.pow(10,header&15);boolean third=((header>>4)&7)!=0;long lat=0,lon=0;JSONArray points=new JSONArray();
+        while(pos[0]<s.length()){lat+=hereSigned(s,pos);lon+=hereSigned(s,pos);if(third)hereSigned(s,pos);points.put(new JSONObject().put("latitude",lat/scale).put("longitude",lon/scale));}return points;
+    }
+    private void updateRouteSummary(JSONObject route)throws Exception{
+        JSONArray legs=route.getJSONArray("legs");long meters=0,seconds=0;boolean known=true;
+        for(int i=0;i<legs.length();i++){JSONObject s=legs.getJSONObject(i).getJSONObject("summary");meters+=s.getLong("lengthInMeters");if(!s.has("travelTimeInSeconds"))known=false;else seconds+=s.getLong("travelTimeInSeconds");}
+        JSONObject sum=new JSONObject().put("lengthInMeters",meters);if(known)sum.put("travelTimeInSeconds",seconds);route.put("summary",sum);
+    }
+    private void applyRouting(JSONObject expected,JSONObject result,long generation){
+        if(routingDestroyed||generation!=routingGeneration||deliveryRoute!=expected)return;
+        if(moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null){routingHandler.postDelayed(()->applyRouting(expected,result,generation),250);return;}
+        try{
+            synchronized(RouteInstaller.class){currentForEdit(expected);writeOfficeRoute(result);}
+            refreshOfficeRoute(result.getString("route"));
+        }catch(Exception e){status.setText("Routing result not saved • route changed");}
+    }
+    private void writeOfficeRoute(JSONObject route)throws Exception{
+        android.util.AtomicFile file=RouteInstaller.file(this,route.getString("route"));java.io.FileOutputStream out=file.startWrite();
+        try{out.write(route.toString().getBytes(StandardCharsets.UTF_8));file.finishWrite(out);}catch(Exception e){file.failWrite(out);throw e;}
+    }
+    private void refreshOfficeRoute(String slot){
+        org.maplibre.android.camera.CameraPosition camera=readyMap.getCameraPosition();boolean rotate=rotationUnlocked;
+        showSavedRoute(slot);rotationUnlocked=rotate;readyMap.getUiSettings().setRotateGesturesEnabled(rotate);readyMap.moveCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(camera));updateCompass();saveView();
+    }
     private static final String[] ROUTING_MODES={"TomTom only","HERE only","TomTom → HERE","HERE → TomTom"};
     private int routingMode(){return Math.max(0,Math.min(3,prefs().getInt("routing_mode",0)));}
     private void chooseRoutingMode(){
-        new android.app.AlertDialog.Builder(this).setTitle("Routing provider (live routing in v0.1.4)").setSingleChoiceItems(ROUTING_MODES,routingMode(),(d,w)->{prefs().edit().putInt("routing_mode",w).apply();d.dismiss();Toast.makeText(this,ROUTING_MODES[w]+" selected",Toast.LENGTH_SHORT).show();}).setNegativeButton("Cancel",null).show();
+        new android.app.AlertDialog.Builder(this).setTitle("Routing provider").setSingleChoiceItems(ROUTING_MODES,routingMode(),(d,w)->{prefs().edit().putInt("routing_mode",w).apply();d.dismiss();requestRouting();}).setNegativeButton("Cancel",null).show();
     }
     private void showRoutingSettings(){
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(8));
         Spinner mode=new Spinner(this);mode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,ROUTING_MODES));mode.setSelection(routingMode());panel.addView(mode);
-        TextView note=new TextView(this);note.setText("Live routing and API key testing will be enabled in v0.1.4. Keys are stored encrypted on this device.");panel.addView(note);
+        TextView note=new TextView(this);note.setText("Keys are stored encrypted on this device. Use Recalculate Route to test the selected provider.");panel.addView(note);
         android.widget.EditText tt=routingKeyField(panel,"TomTom API key","tomtom_key");
         android.widget.EditText here=routingKeyField(panel,"HERE API key","here_key");
         android.widget.Switch auto=new android.widget.Switch(this);auto.setText("Automatic recalculation");auto.setChecked(prefs().getBoolean("routing_auto",true));panel.addView(auto);
@@ -513,7 +605,7 @@ public class MainActivity extends Activity {
         moveBar.setVisibility(android.view.View.GONE);updateMoveButtons();
     }
     private Button toolbarButton(String label,int width){
-        Button b=new Button(this);b.setText(label);b.setTextSize(12);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(0,0,0,0);moveBar.addView(b,new LinearLayout.LayoutParams(dp(width),dp(48)));return b;
+        Button b=new Button(this);b.setText(label);b.setTextSize(12);b.setTextColor(new android.content.res.ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{0xFFB0B8C0,0xFF111111}));b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(0,0,0,0);moveBar.addView(b,new LinearLayout.LayoutParams(dp(width),dp(48)));return b;
     }
     private void updateMoveButtons(){
         if(moveUp==null)return;
@@ -587,7 +679,7 @@ public class MainActivity extends Activity {
         clearMove();
         try{updateMoveMarkers(expected.getJSONArray("stops"),-1);renderDeliveryRows(scroll);}catch(Exception e){editError(e);}
         if(!save)status.setText("Editing cancelled • saved order unchanged");
-        if(save)try{JSONObject route=currentForEdit(expected);rememberEdit(route);saveEdited(route,edited,0);status.setText("Order saved • dashed links need road routing");}catch(Exception e){editError(e);}
+        if(save)try{JSONObject route=currentForEdit(expected);rememberEdit(route);saveEdited(route,edited,0);if(!prefs().getBoolean("routing_auto",true))status.setText("Order saved • dashed links need road routing");}catch(Exception e){editError(e);}
     }
 
     private void deliveryOptions(int index){
@@ -634,11 +726,11 @@ public class MainActivity extends Activity {
             JSONObject route=currentForEdit(expected);JSONArray history=route.optJSONArray("edit_history");
             if(all){
                 JSONArray base=route.optJSONArray("office_stops");if(base==null){if(!route.has("original_legs"))throw new Exception("Already original");rememberEdit(route);base=route.getJSONArray("office_stops");}else rememberEdit(route);
-                saveEdited(route,new JSONArray(base.toString()),0);
+                saveEdited(route,new JSONArray(base.toString()),0,originalLegs(route),route.optString("original_provider",route.getString("provider")));
             }else{
                 if(history==null||history.length()==0)throw new Exception("No saved undo history");
                 JSONObject last=history.getJSONObject(history.length()-1);history.remove(history.length()-1);
-                saveEdited(route,last.getJSONArray("stops"),last.optInt("next",0));
+                saveEdited(route,last.getJSONArray("stops"),last.optInt("next",0),last.optJSONArray("legs"),last.optString("provider",route.getString("provider")));
             }
         }catch(Exception e){editError(e);}
     }
@@ -794,7 +886,7 @@ public class MainActivity extends Activity {
         mapView = new MapView(this);
         frame.addView(mapView);
         status = new TextView(this);
-        status.setText("MapLibre Office Builder v0.1.3");
+        status.setText("MapLibre Office Builder v0.1.4");
         status.setTextColor(Color.RED);
         status.setBackgroundColor(0xBB182A36);
         status.setPadding(18, 12, 18, 12);
@@ -856,7 +948,7 @@ public class MainActivity extends Activity {
             startActivityForResult(pick, IMPORT_ROUTE);
         });
         controls.addView(slots);
-        Button recalc=new Button(this);recalc.setText("Recalculate Route (v0.1.4)");recalc.setEnabled(false);slots.addView(recalc);
+        Button recalc=new Button(this);recalc.setText("Recalculate Route");recalc.setOnClickListener(v->{hideControls();requestRouting();});slots.addView(recalc);
         Button finish=new Button(this);finish.setText("Finish Editing (coming later)");finish.setEnabled(false);slots.addView(finish);
         showRegionButton = new Button(this);
         showRegionButton.setText("Show selected region (AFTER disconnecting)");
@@ -1040,7 +1132,7 @@ public class MainActivity extends Activity {
                 showRouteButton.setEnabled(true);
                 showRegionButton.setEnabled(true);
                 diagnosticButton.setEnabled(true);
-                status.setText("v0.1.3 • Import route JSON to begin editing");
+                status.setText("v0.1.4 • Import route JSON to begin editing");
                 logDebug("STYLE ready sources="+style.getSources().size());
                 if (pendingSlot != null) showSavedRoute(pendingSlot);
                 else if(demoRouteShown) try {loadRoute(style,map);} catch(Exception e){logDebug("Demo restore "+e);}
@@ -1859,7 +1951,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSavedRoute(String slot) {
-        setFollowTruck(false);
+        cancelRouting();setFollowTruck(false);
         if(moveOriginal!=null)clearMove();
         try {
             android.util.AtomicFile file=new android.util.AtomicFile(new java.io.File(getFilesDir(),"route_"+slot+".json"));
@@ -2234,7 +2326,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() { super.onResume(); hideFloating(); mapView.onResume(); refreshSlotLabels(); gpsForeground=true;if(truckGpsEnabled()){startTruckGps(!prefs().getBoolean("gps_asked",false));prefs().edit().putBoolean("gps_asked",true).apply();gpsHandler.removeCallbacks(gpsExpiry);gpsHandler.post(gpsExpiry);}else renderTruck(); }
     @Override protected void onPause() { stopTruckGps();saveView();if(deliveryRoute!=null&&!panelCollapsed)prefs().edit().putInt("scroll_"+deliveryKey,deliveryScroll.getScrollY()).apply(); mapView.onPause(); super.onPause(); }
     @Override protected void onStop() { mapView.onStop(); super.onStop(); }
-    @Override protected void onDestroy() { stopTruckGps();clearMove(); hideFloating(); navHandler.removeCallbacksAndMessages(null); retryHandler.removeCallbacksAndMessages(null); if(downloading && offlineRegion!=null){activeRegionIndex=-1;offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE);} unregisterReceiver(routeChanged); mapView.onDestroy(); super.onDestroy(); }
+    @Override protected void onDestroy() { routingDestroyed=true;cancelRouting();stopTruckGps();clearMove(); hideFloating(); navHandler.removeCallbacksAndMessages(null); retryHandler.removeCallbacksAndMessages(null); if(downloading && offlineRegion!=null){activeRegionIndex=-1;offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE);} unregisterReceiver(routeChanged); mapView.onDestroy(); super.onDestroy(); }
     @Override public void onLowMemory() { super.onLowMemory(); mapView.onLowMemory(); }
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state); mapView.onSaveInstanceState(state);
