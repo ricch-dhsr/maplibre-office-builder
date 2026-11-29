@@ -417,7 +417,7 @@ public class MainActivity extends Activity {
         JSONArray history=route.optJSONArray("edit_history");if(history==null)history=new JSONArray();
         JSONArray bounded=new JSONArray();
         for(int i=Math.max(0,history.length()-19);i<history.length();i++)bounded.put(history.get(i));
-        bounded.put(new JSONObject().put("stops",new JSONArray(stops.toString())).put("next",nextStop).put("legs",route.getJSONArray("legs")).put("provider",route.getString("provider")));if(!route.has("original_provider"))route.put("original_provider",route.getString("provider"));
+        bounded.put(new JSONObject().put("stops",new JSONArray(stops.toString())).put("next",nextStop).put("legs",route.getJSONArray("legs")).put("shaping_points",shapes(route)).put("provider",route.getString("provider")));if(!route.has("original_provider"))route.put("original_provider",route.getString("provider"));
         route.put("edit_history",bounded).put("original_legs",originalLegs(route));
     }
     private JSONObject officeLeg(JSONObject route,JSONObject a,JSONObject b)throws Exception{
@@ -439,6 +439,8 @@ public class MainActivity extends Activity {
         JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
         for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
         for(int i=0;i<nodes.size()-1;i++)legs.put(officeLeg(route,nodes.get(i),nodes.get(i+1)));
+        route.put("shaping_points",keepShapes(route,stops));
+        if(restored==null){for(int i=0;i<legs.length();i++)if(!orderedShapes(route,i).isEmpty())legs.put(i,draftLeg(nodes.get(i),nodes.get(i+1)));}
         route.put("stops",stops).put("legs",restored==null?legs:restored);if(provider!=null)route.put("provider",provider);updateRouteSummary(route);
         String raw=route.toString();RouteInstaller.validate(raw);
         String slot=route.getString("route");android.util.AtomicFile file=RouteInstaller.file(this,slot);
@@ -514,11 +516,11 @@ public class MainActivity extends Activity {
         if(nodes.size()<2)throw new Exception("At least two route points required");
         okhttp3.HttpUrl.Builder url;
         if(provider.equals("tomtom")){
-            StringBuilder path=new StringBuilder();for(JSONObject n:nodes){if(path.length()>0)path.append(":");path.append(n.getDouble("lat")).append(",").append(n.getDouble("lon"));}
+            StringBuilder path=new StringBuilder();for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);if(path.length()>0)path.append(":");path.append(n.getDouble("lat")).append(",").append(n.getDouble("lon"));if(i+1<nodes.size())for(JSONObject s:orderedShapes(route,i))path.append(":").append(s.getDouble("lat")).append(",").append(s.getDouble("lon"));}
             url=new okhttp3.HttpUrl.Builder().scheme("https").host("api.tomtom.com").addPathSegment("routing").addPathSegment("1").addPathSegment("calculateRoute").addPathSegment(path.toString()).addPathSegment("json").addQueryParameter("key",key).addQueryParameter("routeType","fastest").addQueryParameter("travelMode","car").addQueryParameter("computeBestOrder","false").addQueryParameter("traffic","false");
         }else{
             url=new okhttp3.HttpUrl.Builder().scheme("https").host("router.hereapi.com").addPathSegment("v8").addPathSegment("routes").addQueryParameter("apiKey",key).addQueryParameter("transportMode","car").addQueryParameter("routingMode","fast").addQueryParameter("return","polyline,summary");
-            for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);String point=n.getDouble("lat")+","+n.getDouble("lon");boolean delivery=shop==null||i>0&&i<nodes.size()-1;if(delivery&&i>0&&options.optBoolean("curb"))point+=";sideOfStreetHint="+point+";matchSideOfStreet=always";if(i>0&&i<nodes.size()-1&&options.optBoolean("forward"))point+=";uTurnPermission=avoid";url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",point);}
+            for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);String point=n.getDouble("lat")+","+n.getDouble("lon");boolean delivery=shop==null||i>0&&i<nodes.size()-1;if(delivery&&i>0&&options.optBoolean("curb"))point+=";sideOfStreetHint="+point+";matchSideOfStreet=always";if(i>0&&i<nodes.size()-1&&options.optBoolean("forward"))point+=";uTurnPermission=avoid";url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",point);if(i+1<nodes.size())for(JSONObject s:orderedShapes(route,i))url.addQueryParameter("via",s.getDouble("lat")+","+s.getDouble("lon")+";passThrough=true");}
         }
         applyOfficeOptions(url,provider,options);
         okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
@@ -526,7 +528,7 @@ public class MainActivity extends Activity {
         JSONObject response;
         try(okhttp3.Response http=call.execute()){if(!http.isSuccessful())throw new Exception("HTTP "+http.code());if(http.body()==null)throw new Exception("Empty response");response=new JSONObject(http.body().string());}
         JSONArray legs=new JSONArray();JSONObject raw=response.getJSONArray("routes").getJSONObject(0);
-        if(provider.equals("tomtom"))legs=raw.getJSONArray("legs");
+        if(provider.equals("tomtom")){JSONArray all=raw.getJSONArray("legs");int cursor=0;for(int i=0;i+1<nodes.size();i++){int count=1+orderedShapes(route,i).size();JSONArray pts=new JSONArray();long meters=0,seconds=0;for(int j=0;j<count;j++){JSONObject l=all.getJSONObject(cursor++),sum=l.getJSONObject("summary");meters+=sum.getLong("lengthInMeters");seconds+=sum.getLong("travelTimeInSeconds");JSONArray pp=l.getJSONArray("points");for(int k=0;k<pp.length();k++)pts.put(pp.get(k));}legs.put(new JSONObject().put("points",pts).put("summary",new JSONObject().put("lengthInMeters",meters).put("travelTimeInSeconds",seconds)));}if(cursor!=all.length())throw new Exception("Unexpected TomTom leg count");}
         else{
             JSONArray sections=raw.getJSONArray("sections");
             for(int i=0;i<sections.length();i++){JSONObject s=sections.getJSONObject(i),sum=s.getJSONObject("summary");legs.put(new JSONObject().put("points",decodeHerePolyline(s.getString("polyline"))).put("summary",new JSONObject().put("lengthInMeters",sum.getLong("length")).put("travelTimeInSeconds",sum.getLong("duration"))));}
@@ -553,7 +555,7 @@ public class MainActivity extends Activity {
     }
     private void applyRouting(JSONObject expected,JSONObject result,long generation){
         if(routingDestroyed||generation!=routingGeneration||deliveryRoute!=expected)return;
-        if(moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null){routingHandler.postDelayed(()->applyRouting(expected,result,generation),250);return;}
+        if(shapeDragRoute!=null||moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null){routingHandler.postDelayed(()->applyRouting(expected,result,generation),250);return;}
         try{
             synchronized(RouteInstaller.class){currentForEdit(expected);writeOfficeRoute(result);}
             refreshOfficeRoute(result.getString("route"));
@@ -768,11 +770,11 @@ public class MainActivity extends Activity {
             JSONObject route=currentForEdit(expected);JSONArray history=route.optJSONArray("edit_history");
             if(all){
                 JSONArray base=route.optJSONArray("office_stops");if(base==null){if(!route.has("original_legs"))throw new Exception("Already original");rememberEdit(route);base=route.getJSONArray("office_stops");}else rememberEdit(route);
-                saveEdited(route,new JSONArray(base.toString()),0,originalLegs(route),route.optString("original_provider",route.getString("provider")));
+                route.remove("shaping_points");saveEdited(route,new JSONArray(base.toString()),0,originalLegs(route),route.optString("original_provider",route.getString("provider")));
             }else{
                 if(history==null||history.length()==0)throw new Exception("No saved undo history");
                 JSONObject last=history.getJSONObject(history.length()-1);history.remove(history.length()-1);
-                saveEdited(route,last.getJSONArray("stops"),last.optInt("next",0),last.optJSONArray("legs"),last.optString("provider",route.getString("provider")));
+                route.put("shaping_points",last.optJSONArray("shaping_points")==null?new JSONArray():last.getJSONArray("shaping_points"));saveEdited(route,last.getJSONArray("stops"),last.optInt("next",0),last.optJSONArray("legs"),last.optString("provider",route.getString("provider")));
             }
         }catch(Exception e){editError(e);}
     }
@@ -781,6 +783,7 @@ public class MainActivity extends Activity {
         android.graphics.PointF p=readyMap.getProjection().toScreenLocation(point);
         List<Feature> hits=readyMap.queryRenderedFeatures(p,"numbered-stops");
         JSONObject expected=deliveryRoute;
+        int shape=shapeHit(point);if(moveOriginal==null&&shape>=0){new android.app.AlertDialog.Builder(this).setTitle("Shaping point").setItems(new String[]{"Remove shaping point"},(d,w)->{try{JSONObject route=currentForEdit(expected);rememberEdit(route);JSONArray a=shapes(route);int leg=a.getJSONObject(shape).getInt("leg");a.remove(shape);route.put("shaping_points",a);saveShapeEdit(route,leg);}catch(Exception e){editError(e);}}).setNegativeButton("Cancel",null).show();return true;}
         JSONArray stops=moveOriginal!=null?moveStops:expected.optJSONArray("stops");
         if(stops==null)return false;
         for(Feature f:hits)if(f.hasProperty("number")){
@@ -800,6 +803,69 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private JSONObject shapeDragRoute;
+    private int shapeDragLeg=-1,shapeDragIndex=-1;
+    private LatLng shapeDragStart,shapeDragPoint;
+    private float shapeDownX,shapeDownY;
+    private boolean shapeMoved;
+    private JSONArray shapes(JSONObject route){JSONArray a=route.optJSONArray("shaping_points");return a==null?new JSONArray():a;}
+    private List<JSONObject> shapeNodes(JSONObject route,JSONArray stops)throws Exception{
+        List<JSONObject> n=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)n.add(shop);for(int i=0;i<stops.length();i++)n.add(stops.getJSONObject(i));if(shop!=null)n.add(shop);return n;
+    }
+    private String shapeNodeKey(JSONObject n){return n.optString("address","")+"|"+n.optDouble("lat")+"|"+n.optDouble("lon");}
+    private String shapeLegKey(List<JSONObject> n,int i){return shapeNodeKey(n.get(i))+"→"+shapeNodeKey(n.get(i+1));}
+    private JSONArray keepShapes(JSONObject route,JSONArray stops)throws Exception{
+        List<JSONObject> nodes=shapeNodes(route,stops);JSONArray result=new JSONArray(),old=shapes(route);
+        for(int i=0;i<old.length();i++){JSONObject s=old.getJSONObject(i);for(int j=0;j+1<nodes.size();j++)if(shapeLegKey(nodes,j).equals(s.optString("connection"))){result.put(new JSONObject(s.toString()).put("leg",j));break;}}
+        return result;
+    }
+    private void renderShapes(JSONArray points,LatLng preview){
+        if(readyStyle==null)return;
+        List<Feature> fs=new ArrayList<>();
+        for(int i=0;i<points.length();i++){if(preview!=null&&i==shapeDragIndex)continue;JSONObject s=points.optJSONObject(i);Feature f=Feature.fromGeometry(Point.fromLngLat(s.optDouble("lon"),s.optDouble("lat")));f.addNumberProperty("shape",i);fs.add(f);}
+        if(preview!=null)fs.add(Feature.fromGeometry(Point.fromLngLat(preview.getLongitude(),preview.getLatitude())));
+        GeoJsonSource source=(GeoJsonSource)readyStyle.getSource("office-shapes-source");
+        if(source!=null){source.setGeoJson(FeatureCollection.fromFeatures(fs));return;}
+        readyStyle.addSource(new GeoJsonSource("office-shapes-source",FeatureCollection.fromFeatures(fs)));
+        org.maplibre.android.style.layers.CircleLayer layer=new org.maplibre.android.style.layers.CircleLayer("office-shapes","office-shapes-source");
+        layer.withProperties(PropertyFactory.circleRadius(7f),PropertyFactory.circleColor(Color.WHITE),PropertyFactory.circleStrokeColor(0xFF2375DB),PropertyFactory.circleStrokeWidth(3f));readyStyle.addLayer(layer);
+    }
+    private int shapeHit(LatLng point){
+        if(deliveryRoute==null||readyMap==null)return -1;
+        android.graphics.PointF p=readyMap.getProjection().toScreenLocation(point);JSONArray a=shapes(deliveryRoute);
+        for(int i=0;i<a.length();i++){JSONObject s=a.optJSONObject(i);android.graphics.PointF q=readyMap.getProjection().toScreenLocation(new LatLng(s.optDouble("lat"),s.optDouble("lon")));if(Math.hypot(p.x-q.x,p.y-q.y)<=dp(14))return i;}return -1;
+    }
+    private double shapeFraction(JSONObject leg,LatLng point)throws Exception{
+        JSONArray pts=leg.getJSONArray("points");double total=0,best=Double.MAX_VALUE,along=0;
+        for(int j=1;j<pts.length();j++){JSONObject a=pts.getJSONObject(j-1),b=pts.getJSONObject(j);double x=a.getDouble("longitude")-point.getLongitude(),y=a.getDouble("latitude")-point.getLatitude(),dx=b.getDouble("longitude")-a.getDouble("longitude"),dy=b.getDouble("latitude")-a.getDouble("latitude");double len=Math.hypot(dx,dy),t=len==0?0:Math.max(0,Math.min(1,-(x*dx+y*dy)/(len*len)));double dist=Math.hypot(x+t*dx,y+t*dy);if(dist<best){best=dist;along=total+t*len;}total+=len;}return total==0?0.5:along/total;
+    }
+    private boolean beginShapeDrag(LatLng point){
+        if(deliveryRoute==null||readyMap==null||readyStyle==null||draftOriginal!=null||relocatingRoute!=null||moveOriginal!=null)return false;
+        try{
+            int index=shapeHit(point);int leg;LatLng start=point;
+            if(index>=0){JSONObject s=shapes(deliveryRoute).getJSONObject(index);leg=s.getInt("leg");start=new LatLng(s.getDouble("lat"),s.getDouble("lon"));}
+            else{double[] hit=nearestLeg(deliveryRoute.getJSONArray("legs"),point.getLatitude(),point.getLongitude());leg=(int)hit[0];if(leg<0)return false;start=new LatLng(hit[2],hit[3]);android.graphics.PointF a=readyMap.getProjection().toScreenLocation(point),b=readyMap.getProjection().toScreenLocation(start);if(Math.hypot(a.x-b.x,a.y-b.y)>dp(18))return false;}
+            shapeDragRoute=deliveryRoute;shapeDragLeg=leg;shapeDragIndex=index;shapeDragStart=start;shapeDragPoint=start;shapeMoved=false;renderShapes(shapes(deliveryRoute),start);return true;
+        }catch(Exception e){return false;}
+    }
+    private void finishShapeDrag(boolean commit){
+        JSONObject expected=shapeDragRoute;int leg=shapeDragLeg,index=shapeDragIndex;LatLng start=shapeDragStart,end=shapeDragPoint;boolean moved=shapeMoved;
+        shapeDragRoute=null;shapeDragIndex=-1;shapeDragLeg=-1;
+        if(expected==null||expected!=deliveryRoute)return;
+        renderShapes(shapes(expected),null);
+        if(!commit||!moved)return;
+        try{JSONObject route=currentForEdit(expected);rememberEdit(route);JSONArray old=shapes(route),next=new JSONArray();List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));
+            JSONObject s=index>=0?new JSONObject(old.getJSONObject(index).toString()):new JSONObject().put("leg",leg).put("connection",shapeLegKey(nodes,leg)).put("fraction",shapeFraction(route.getJSONArray("legs").getJSONObject(leg),start));
+            s.put("lat",end.getLatitude()).put("lon",end.getLongitude());
+            for(int i=0;i<old.length();i++)if(i!=index)next.put(old.get(i));next.put(s);route.put("shaping_points",next);saveShapeEdit(route,leg);
+        }catch(Exception e){editError(e);}
+    }
+    private void saveShapeEdit(JSONObject route,int leg)throws Exception{
+        cancelRouting();JSONArray legs=route.getJSONArray("legs");List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));JSONObject draft=draftLeg(nodes.get(leg),nodes.get(leg+1));JSONArray pts=new JSONArray();pts.put(draft.getJSONArray("points").get(0));for(JSONObject s:orderedShapes(route,leg))pts.put(new JSONObject().put("latitude",s.getDouble("lat")).put("longitude",s.getDouble("lon")));pts.put(draft.getJSONArray("points").get(1));draft.put("points",pts);legs.put(leg,draft);updateRouteSummary(route);RouteInstaller.validate(route.toString());writeOfficeRoute(route);refreshOfficeRoute(route.getString("route"));requestRouting();
+    }
+    private List<JSONObject> orderedShapes(JSONObject route,int leg)throws Exception{
+        List<JSONObject> list=new ArrayList<>();JSONArray a=shapes(route);for(int i=0;i<a.length();i++){JSONObject s=a.getJSONObject(i);if(s.optInt("leg",-1)==leg)list.add(s);}list.sort((x,y)->Double.compare(x.optDouble("fraction"),y.optDouble("fraction")));return list;
+    }
     private boolean handleMapLongPress(LatLng point){
         if(moveOriginal!=null)return true;
         if(relocatingRoute!=null){
@@ -818,6 +884,7 @@ public class MainActivity extends Activity {
                 return true;
             }
         }
+        if(beginShapeDrag(point))return true;
         beginAddDelivery(point);return true;
     }
 
@@ -928,7 +995,7 @@ public class MainActivity extends Activity {
         mapView = new MapView(this);
         frame.addView(mapView);
         status = new TextView(this);
-        status.setText("MapLibre Office Builder v0.1.5");
+        status.setText("MapLibre Office Builder v0.1.6");
         status.setTextColor(Color.RED);
         status.setBackgroundColor(0xBB182A36);
         status.setPadding(18, 12, 18, 12);
@@ -1174,7 +1241,7 @@ public class MainActivity extends Activity {
                 showRouteButton.setEnabled(true);
                 showRegionButton.setEnabled(true);
                 diagnosticButton.setEnabled(true);
-                status.setText("v0.1.5 • Import route JSON to begin editing");
+                status.setText("v0.1.6 • Import route JSON to begin editing");
                 logDebug("STYLE ready sources="+style.getSources().size());
                 if (pendingSlot != null) showSavedRoute(pendingSlot);
                 else if(demoRouteShown) try {loadRoute(style,map);} catch(Exception e){logDebug("Demo restore "+e);}
@@ -1808,10 +1875,10 @@ public class MainActivity extends Activity {
         originalRoadFilters.clear();
         if(style.getLayer("route-street-labels")!=null)style.removeLayer("route-street-labels");
         if(style.getSource("route-street-source")!=null)style.removeSource("route-street-source");
-        for (String id : new String[]{"numbered-stops","here-route-line","tomtom-route-line","route-line-border","unrouted-line"}) {
+        for (String id : new String[]{"numbered-stops","here-route-line","tomtom-route-line","route-line-border","unrouted-line","office-shapes"}) {
             if (style.getLayer(id) != null) style.removeLayer(id);
         }
-        for (String id : new String[]{"stops-source","route-source","unrouted-source"}) {
+        for (String id : new String[]{"stops-source","route-source","unrouted-source","office-shapes-source"}) {
             if (style.getSource(id) != null) style.removeSource(id);
         }
     }
@@ -1993,7 +2060,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSavedRoute(String slot) {
-        cancelRouting();setFollowTruck(false);
+        shapeDragRoute=null;shapeDragIndex=-1;cancelRouting();setFollowTruck(false);
         if(moveOriginal!=null)clearMove();
         try {
             android.util.AtomicFile file=new android.util.AtomicFile(new java.io.File(getFilesDir(),"route_"+slot+".json"));
@@ -2061,6 +2128,7 @@ public class MainActivity extends Activity {
             SymbolLayer layer=new SymbolLayer("numbered-stops","stops-source");
             layer.withProperties(PropertyFactory.iconImage(Expression.get("icon")),PropertyFactory.iconAllowOverlap(true),PropertyFactory.iconIgnorePlacement(true),PropertyFactory.iconSize(markerPercent/100f));
             readyStyle.addLayer(layer);
+            renderShapes(shapes(route),null);
             raiseTruckLayer();
             try {
                 routeBounds=bounds.build();
@@ -2337,6 +2405,8 @@ public class MainActivity extends Activity {
              if(!rect.contains((int)e.getRawX(),(int)e.getRawY())){hideControls();dismissMenuGesture=true;}
          }
      }
+     if(shapeDragRoute!=null){if(action==android.view.MotionEvent.ACTION_MOVE){int[] loc=new int[2];mapView.getLocationOnScreen(loc);shapeDragPoint=readyMap.getProjection().fromScreenLocation(new android.graphics.PointF(e.getRawX()-loc[0],e.getRawY()-loc[1]));if(Math.hypot(e.getRawX()-shapeDownX,e.getRawY()-shapeDownY)>dp(8))shapeMoved=true;renderShapes(shapes(shapeDragRoute),shapeDragPoint);return true;}if(action==android.view.MotionEvent.ACTION_UP||action==android.view.MotionEvent.ACTION_CANCEL||action==android.view.MotionEvent.ACTION_POINTER_DOWN){android.view.MotionEvent cancel=android.view.MotionEvent.obtain(e);cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);super.dispatchTouchEvent(cancel);cancel.recycle();finishShapeDrag(action==android.view.MotionEvent.ACTION_UP);return true;}}
+     if(action==android.view.MotionEvent.ACTION_DOWN){shapeDownX=e.getRawX();shapeDownY=e.getRawY();}
      if(dismissMenuGesture){if(action==android.view.MotionEvent.ACTION_UP||action==android.view.MotionEvent.ACTION_CANCEL)dismissMenuGesture=false;return true;}
      return super.dispatchTouchEvent(e);
  }
