@@ -492,7 +492,7 @@ public class MainActivity extends Activity {
     private void requestRouting(){
         if(deliveryRoute==null||routingDestroyed)return;
         cancelRouting();final long generation=routingGeneration;final JSONObject expected=deliveryRoute;
-        final int mode=routingMode();final String tt,here;
+        final int mode=routingMode();final String tt,here; final JSONObject ttOptions=officeOptions("tomtom"),hereOptions=officeOptions("here");
         try{tt=decryptRoutingKey(prefs().getString("tomtom_key",""));here=decryptRoutingKey(prefs().getString("here_key",""));}catch(Exception e){status.setText("Routing keys unavailable");return;}
         status.setText("Calculating route • "+ROUTING_MODES[mode]);
         new Thread(()->{
@@ -500,14 +500,14 @@ public class MainActivity extends Activity {
             String error="No routing provider available";
             for(String provider:providers){
                 try{
-                    JSONObject result=calculateOfficeRoute(expected,provider,provider.equals("tomtom")?tt:here,generation);
+                    JSONObject result=calculateOfficeRoute(expected,provider,provider.equals("tomtom")?tt:here,generation,provider.equals("tomtom")?ttOptions:hereOptions);
                     routingHandler.post(()->applyRouting(expected,result,generation));return;
                 }catch(Exception e){error=provider+": "+(e instanceof java.io.IOException?"Network request failed":e.getMessage());}
             }
             final String message=error;routingHandler.post(()->{if(generation==routingGeneration&&deliveryRoute==expected)status.setText("Routing failed • "+message);});
         },"office-routing").start();
     }
-    private JSONObject calculateOfficeRoute(JSONObject route,String provider,String key,long generation)throws Exception{
+    private JSONObject calculateOfficeRoute(JSONObject route,String provider,String key,long generation,JSONObject options)throws Exception{
         if(key.isEmpty())throw new Exception("API key missing");
         List<JSONObject> nodes=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
         JSONArray stops=route.getJSONArray("stops");for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
@@ -518,8 +518,9 @@ public class MainActivity extends Activity {
             url=new okhttp3.HttpUrl.Builder().scheme("https").host("api.tomtom.com").addPathSegment("routing").addPathSegment("1").addPathSegment("calculateRoute").addPathSegment(path.toString()).addPathSegment("json").addQueryParameter("key",key).addQueryParameter("routeType","fastest").addQueryParameter("travelMode","car").addQueryParameter("computeBestOrder","false").addQueryParameter("traffic","false");
         }else{
             url=new okhttp3.HttpUrl.Builder().scheme("https").host("router.hereapi.com").addPathSegment("v8").addPathSegment("routes").addQueryParameter("apiKey",key).addQueryParameter("transportMode","car").addQueryParameter("routingMode","fast").addQueryParameter("return","polyline,summary");
-            for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",n.getDouble("lat")+","+n.getDouble("lon"));}
+            for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);String point=n.getDouble("lat")+","+n.getDouble("lon");boolean delivery=shop==null||i>0&&i<nodes.size()-1;if(delivery&&i>0&&options.optBoolean("curb"))point+=";sideOfStreetHint="+point+";matchSideOfStreet=always";if(i>0&&i<nodes.size()-1&&options.optBoolean("forward"))point+=";uTurnPermission=avoid";url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",point);}
         }
+        applyOfficeOptions(url,provider,options);
         okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
         synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
         JSONObject response;
@@ -571,6 +572,47 @@ public class MainActivity extends Activity {
     private void chooseRoutingMode(){
         new android.app.AlertDialog.Builder(this).setTitle("Routing provider").setSingleChoiceItems(ROUTING_MODES,routingMode(),(d,w)->{prefs().edit().putInt("routing_mode",w).apply();d.dismiss();requestRouting();}).setNegativeButton("Cancel",null).show();
     }
+    private JSONObject officeOptions(String provider){
+        try{return new JSONObject(prefs().getString("office_options_"+provider,"{}"));}catch(Exception e){return new JSONObject();}
+    }
+    private void applyOfficeOptions(okhttp3.HttpUrl.Builder url,String provider,JSONObject o){
+        boolean tt=provider.equals("tomtom"),truck=o.optBoolean("truck");
+        url.setQueryParameter(tt?"travelMode":"transportMode",truck?"truck":"car");
+        url.setQueryParameter(tt?"routeType":"routingMode",o.optString("type",tt?"fastest":"fast"));
+        if(tt){url.setQueryParameter("traffic",String.valueOf(o.optBoolean("traffic")));if(o.optBoolean("curb"))url.addQueryParameter("arrivalSidePreference","curbSide");}
+        else if(o.has("traffic")&&!o.optBoolean("traffic"))url.addQueryParameter("traffic[mode]","disabled");
+        String depart=o.optString("departure","");if(!depart.isEmpty())url.addQueryParameter(tt?"departAt":"departureTime",depart);
+        String[] keys={"highway","toll","unpaved","ferry","tunnel","cartrain","hov","border","lez","repeat","uturn"};
+        String[] tom={"motorways","tollRoads","unpavedRoads","ferries","tunnels","carTrains","carpools","borderCrossings","lowEmissionZones","alreadyUsedRoads",""};
+        String[] her={"controlledAccessHighway","tollRoad","dirtRoad","ferry","tunnel","carShuttleTrain","","","", "", "uTurns"};
+        List<String> avoids=new ArrayList<>();for(int i=0;i<keys.length;i++)if(o.optBoolean(keys[i])){String v=tt?tom[i]:her[i];if(!v.isEmpty()){if(tt)url.addQueryParameter("avoid",v);else avoids.add(v);}}
+        if(!tt&&!avoids.isEmpty())url.addQueryParameter("avoid[features]",android.text.TextUtils.join(",",avoids));
+        String[] nums={"weight","height","width","length","speed","axleweight","axles"};
+        String[] tn={"vehicleWeight","vehicleHeight","vehicleWidth","vehicleLength","vehicleMaxSpeed","vehicleAxleWeight","vehicleNumberOfAxles"};
+        String[] hn={"vehicle[grossWeight]","vehicle[height]","vehicle[width]","vehicle[length]","vehicle[speedCap]","vehicle[weightPerAxle]",""};
+        double[] tf={0.45359237,0.3048,0.3048,0.3048,1.609344,0.45359237,1};
+        double[] hf={0.45359237,30.48,30.48,30.48,0.44704,0.45359237,1};
+        for(int i=0;i<nums.length;i++){double v=o.optDouble(nums[i],0);if(v<=0||(!truck&&i!=4))continue;String name=tt?tn[i]:hn[i];if(name.isEmpty())continue;double converted=v*(tt?tf[i]:hf[i]);boolean integer=tt?(i==0||i>=4):i!=4;url.addQueryParameter(name,integer?Long.toString(Math.round(converted)):String.format(Locale.US,"%.3f",converted));}
+    }
+    private void officeLabel(LinearLayout panel,String value){TextView t=new TextView(this);t.setText(value);t.setPadding(0,dp(12),0,dp(3));t.setTypeface(null,android.graphics.Typeface.BOLD);panel.addView(t);}
+    private void showProviderOptions(String provider){
+        boolean tt=provider.equals("tomtom");JSONObject old=officeOptions(provider);
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(12));
+        ScrollView scroll=new ScrollView(this);scroll.addView(panel);
+        String[] types=tt?new String[]{"fastest","shortest","short","eco"}:new String[]{"fast","short"};
+        String[] labels=tt?new String[]{"Fastest","Shortest","Balanced","Eco"}:new String[]{"Fastest","Shortest"};
+        officeLabel(panel,"Route type");Spinner type=new Spinner(this);type.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,labels));type.setSelection(Math.max(0,java.util.Arrays.asList(types).indexOf(old.optString("type",types[0]))));panel.addView(type);
+        java.util.LinkedHashMap<String,android.widget.CheckBox> checks=new java.util.LinkedHashMap<>();
+        String[] keys={"traffic","curb","forward","uturn","highway","toll","unpaved","ferry","tunnel","cartrain","hov","border","lez","repeat","truck"};
+        String[] names={"Use live traffic","Prefer curbside delivery","Continue forward at deliveries","Avoid U-turns globally","Avoid highways","Avoid toll roads","Avoid unpaved roads","Avoid ferries","Avoid tunnels","Avoid car trains","Avoid HOV lanes","Avoid border crossings","Avoid low emission zones","Avoid previously used roads","Truck routing"};
+        for(int i=0;i<keys.length;i++){if(tt&&(i==2||i==3)||!tt&&i>=10&&i<=13)continue;if(i==1)officeLabel(panel,"Delivery approach");if(i==4)officeLabel(panel,"Road avoidance");if(i==14)officeLabel(panel,"Vehicle profile");android.widget.CheckBox b=new android.widget.CheckBox(this);b.setText(names[i]);b.setChecked(old.optBoolean(keys[i],i==0&&!tt));panel.addView(b);checks.put(keys[i],b);}
+        officeLabel(panel,"Scheduled departure (optional ISO date/time)");android.widget.EditText departure=new android.widget.EditText(this);departure.setSingleLine(true);departure.setHint("2026-12-01T06:00:00");departure.setText(old.optString("departure",""));panel.addView(departure);
+        String[] nk={"weight","height","width","length","speed","axleweight","axles"};String[] nl={"Gross weight (lb)","Height (ft)","Width (ft)","Length (ft)","Maximum speed (mph)","Axle weight (lb)","Number of axles"};
+        java.util.LinkedHashMap<String,android.widget.EditText> fields=new java.util.LinkedHashMap<>();
+        for(int i=0;i<nk.length;i++){if(!tt&&i==6)continue;officeLabel(panel,nl[i]);android.widget.EditText e=new android.widget.EditText(this);e.setSingleLine(true);e.setInputType(8194);e.setHint("Optional");e.setText(old.optString(nk[i],""));panel.addView(e);fields.put(nk[i],e);}
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle((tt?"TomTom":"HERE")+" routing preferences").setView(scroll).setNegativeButton("Cancel",null).setNeutralButton("Defaults",null).setPositiveButton("Save",null).create();
+        dialog.setOnShowListener(v->{dialog.getButton(-3).setOnClickListener(b->{prefs().edit().remove("office_options_"+provider).apply();dialog.dismiss();requestRouting();});dialog.getButton(-1).setOnClickListener(b->{try{JSONObject o=new JSONObject();o.put("type",types[type.getSelectedItemPosition()]);for(String k:checks.keySet())o.put(k,checks.get(k).isChecked());String d=departure.getText().toString().trim();if(!d.isEmpty()){try{java.time.OffsetDateTime.parse(d);}catch(Exception ex){java.time.LocalDateTime.parse(d);}o.put("departure",d);}for(String k:fields.keySet()){String s=fields.get(k).getText().toString().trim();if(!s.isEmpty()){double n=Double.parseDouble(s);if(!Double.isFinite(n)||n<=0||k.equals("speed")&&n>155||k.equals("axles")&&n!=Math.rint(n))throw new Exception("Invalid vehicle value");o.put(k,s);}}prefs().edit().putString("office_options_"+provider,o.toString()).apply();dialog.dismiss();requestRouting();}catch(Exception ex){Toast.makeText(this,"Check departure time and vehicle values",Toast.LENGTH_LONG).show();}});});dialog.show();
+    }
     private void showRoutingSettings(){
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(8));
         Spinner mode=new Spinner(this);mode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,ROUTING_MODES));mode.setSelection(routingMode());panel.addView(mode);
@@ -578,7 +620,7 @@ public class MainActivity extends Activity {
         android.widget.EditText tt=routingKeyField(panel,"TomTom API key","tomtom_key");
         android.widget.EditText here=routingKeyField(panel,"HERE API key","here_key");
         android.widget.Switch auto=new android.widget.Switch(this);auto.setText("Automatic recalculation");auto.setChecked(prefs().getBoolean("routing_auto",true));panel.addView(auto);
-        new android.app.AlertDialog.Builder(this).setTitle("Routing Settings").setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{String t=encryptRoutingKey(tt.getText().toString().trim()),h=encryptRoutingKey(here.getText().toString().trim());prefs().edit().putString("tomtom_key",t).putString("here_key",h).putInt("routing_mode",mode.getSelectedItemPosition()).putBoolean("routing_auto",auto.isChecked()).apply();}catch(Exception ex){Toast.makeText(this,"Unable to save routing keys",Toast.LENGTH_LONG).show();}}).show();
+        new android.app.AlertDialog.Builder(this).setTitle("Routing Settings").setView(panel).setNeutralButton("Provider options",(d,w)->new android.app.AlertDialog.Builder(this).setTitle("Choose provider").setItems(new String[]{"HERE","TomTom"},(x,i)->showProviderOptions(i==0?"here":"tomtom")).show()).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{String t=encryptRoutingKey(tt.getText().toString().trim()),h=encryptRoutingKey(here.getText().toString().trim());prefs().edit().putString("tomtom_key",t).putString("here_key",h).putInt("routing_mode",mode.getSelectedItemPosition()).putBoolean("routing_auto",auto.isChecked()).apply();}catch(Exception ex){Toast.makeText(this,"Unable to save routing keys",Toast.LENGTH_LONG).show();}}).show();
     }
     private android.widget.EditText routingKeyField(LinearLayout panel,String label,String name){
         TextView title=new TextView(this);title.setText(label);panel.addView(title);
@@ -886,7 +928,7 @@ public class MainActivity extends Activity {
         mapView = new MapView(this);
         frame.addView(mapView);
         status = new TextView(this);
-        status.setText("MapLibre Office Builder v0.1.4");
+        status.setText("MapLibre Office Builder v0.1.5");
         status.setTextColor(Color.RED);
         status.setBackgroundColor(0xBB182A36);
         status.setPadding(18, 12, 18, 12);
@@ -1132,7 +1174,7 @@ public class MainActivity extends Activity {
                 showRouteButton.setEnabled(true);
                 showRegionButton.setEnabled(true);
                 diagnosticButton.setEnabled(true);
-                status.setText("v0.1.4 • Import route JSON to begin editing");
+                status.setText("v0.1.5 • Import route JSON to begin editing");
                 logDebug("STYLE ready sources="+style.getSources().size());
                 if (pendingSlot != null) showSavedRoute(pendingSlot);
                 else if(demoRouteShown) try {loadRoute(style,map);} catch(Exception e){logDebug("Demo restore "+e);}
