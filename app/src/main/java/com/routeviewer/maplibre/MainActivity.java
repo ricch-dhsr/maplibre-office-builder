@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
     private boolean freshTruckFix(){
         return truckFix!=null&&android.os.SystemClock.elapsedRealtimeNanos()-truckFix.getElapsedRealtimeNanos()<15000000000L;
     }
-    private boolean truckGpsEnabled(){return prefs().getBoolean("truck_gps_enabled",true);}
+    private boolean truckGpsEnabled(){return prefs().getBoolean("truck_gps_enabled",false);}
     private void applyTruckGpsSetting(boolean enabled){
         prefs().edit().putBoolean("truck_gps_enabled",enabled).apply();
         if(!enabled){
@@ -465,6 +465,7 @@ public class MainActivity extends Activity {
         if(moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null)return;
         try{
             moveOriginal=deliveryRoute;moveStops=new JSONArray(deliveryRoute.getJSONArray("stops").toString());
+            for(int i=0;i<moveStops.length();i++){JSONObject s=moveStops.getJSONObject(i);if(!s.has("original_index"))s.put("original_index",i+1);}
             moveFrom=moveIndex=index;moveScroll=deliveryScroll.getScrollY();
             panelCollapsed=false;layoutDeliveryPanel();hideControls();
             moveBar=new LinearLayout(this);moveBar.setBackgroundColor(0xFF34434F);
@@ -502,6 +503,7 @@ public class MainActivity extends Activity {
         deliveryScroll.post(()->{if(moveOriginal==null||moveIndex!=selected)return;android.view.View row=deliveryRows.getChildAt(selected*2);if(row!=null){int y=deliveryScroll.getScrollY();if(row.getTop()<y)deliveryScroll.scrollTo(0,row.getTop());else if(row.getBottom()>y+deliveryScroll.getHeight())deliveryScroll.scrollTo(0,row.getBottom()-deliveryScroll.getHeight());}});
         updateMoveMarkers(moveStops,moveIndex);
         moveUp.setEnabled(moveIndex>0);moveDown.setEnabled(moveIndex<moveStops.length()-1);
+        status.setText("Editing delivery "+(moveIndex+1)+" of "+moveStops.length()+" • original road line");
     }
     private void updateMoveMarkers(JSONArray stops,int selected)throws Exception{
         if(readyStyle==null)return;
@@ -527,10 +529,11 @@ public class MainActivity extends Activity {
     }
     private void finishMove(boolean save){
         if(moveOriginal==null)return;
-        JSONObject expected=moveOriginal;int from=moveFrom,to=moveIndex,scroll=moveScroll;
+        JSONObject expected=moveOriginal;JSONArray edited=moveStops;int scroll=moveScroll;
         clearMove();
         try{updateMoveMarkers(expected.getJSONArray("stops"),-1);renderDeliveryRows(scroll);}catch(Exception e){editError(e);}
-        if(save&&from!=to)modifyStop(expected,from,"move",null,null,to);
+        if(!save)status.setText("Editing cancelled • saved order unchanged");
+        if(save)try{JSONObject route=currentForEdit(expected);rememberEdit(route);saveEdited(route,edited,0);status.setText("Order saved • original road line — recalculation pending");}catch(Exception e){editError(e);}
     }
 
     private void deliveryOptions(int index){
@@ -586,11 +589,11 @@ public class MainActivity extends Activity {
         }catch(Exception e){editError(e);}
     }
     private boolean handleMapTap(LatLng point){
-        if(moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null||deliveryRoute==null||readyMap==null||readyStyle==null||readyStyle.getLayer("numbered-stops")==null)return false;
+        if(relocatingRoute!=null||draftOriginal!=null||deliveryRoute==null||readyMap==null||readyStyle==null||readyStyle.getLayer("numbered-stops")==null)return false;
         android.graphics.PointF p=readyMap.getProjection().toScreenLocation(point);
         List<Feature> hits=readyMap.queryRenderedFeatures(p,"numbered-stops");
         JSONObject expected=deliveryRoute;
-        JSONArray stops=expected.optJSONArray("stops");
+        JSONArray stops=moveOriginal!=null?moveStops:expected.optJSONArray("stops");
         if(stops==null)return false;
         for(Feature f:hits)if(f.hasProperty("number")){
             int index=f.getNumberProperty("number").intValue()-1;
@@ -603,7 +606,7 @@ public class MainActivity extends Activity {
                 }
             }
             if(ids.size()==1)selectDelivery(index,false);
-            else if(ids.size()>1)new android.app.AlertDialog.Builder(this).setTitle("Select delivery").setItems(names.toArray(new String[0]),(d,w)->{if(expected==deliveryRoute&&moveOriginal==null&&relocatingRoute==null&&draftOriginal==null)selectDelivery(ids.get(w),false);}).setNegativeButton("Cancel",null).show();
+            else if(ids.size()>1)new android.app.AlertDialog.Builder(this).setTitle("Select delivery").setItems(names.toArray(new String[0]),(d,w)->{if(expected==deliveryRoute&&relocatingRoute==null&&draftOriginal==null)selectDelivery(ids.get(w),false);}).setNegativeButton("Cancel",null).show();
             return true;
         }
         return false;
@@ -631,21 +634,11 @@ public class MainActivity extends Activity {
     }
 
     private void selectDelivery(int index,boolean longPress){
-        if(moveOriginal!=null)return;
-        try{
-            JSONArray stops=deliveryRoute.getJSONArray("stops");JSONObject s=stops.getJSONObject(index);
-            android.content.Intent intent=new android.content.Intent("com.routebuilder.office."+(longPress?"LIST_LONG_PRESS":"LIST_TAP"));
-            intent.setPackage("net.dinglisch.android.taskerm");
-            intent.putExtra("address",s.getString("address"));intent.putExtra("lat",String.valueOf(s.getDouble("lat")));intent.putExtra("lon",String.valueOf(s.getDouble("lon")));
-            intent.putExtra("index",String.valueOf(index+1));intent.putExtra("route",deliveryRoute.getString("route"));intent.putExtra("date",deliveryRoute.optString("date",""));intent.putExtra("total",String.valueOf(stops.length()));
-            if(!longPress){
-                nextStop=skipDeleted(stops,index+1);int y=deliveryRows.getChildAt(index*2).getTop();
-                prefs().edit().putInt("next_"+deliveryKey,nextStop).putInt("scroll_"+deliveryKey,y).apply();
-                for(int i=0;i<stops.length();i++)((LinearLayout)deliveryRows.getChildAt(i*2)).getChildAt(1).setBackgroundColor(stops.optJSONObject(i).optBoolean("deleted")?0xFFFCE1E1:i==nextStop?0xFF8DDC91:Color.WHITE);
-                deliveryScroll.scrollTo(0,y);
-            }
-            if(longPress||!prefs().getBoolean("native_nav",true))sendBroadcast(intent);else launchDestination(s);logDebug("LIST "+(longPress?"long":"tap")+" "+(index+1));
-        }catch(Exception e){logDebug("LIST error "+e);Toast.makeText(this,"Selection failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}
+        if(deliveryRoute==null)return;
+        if(moveOriginal==null){beginMove(index);return;}
+        if(index<0||index>=moveStops.length())return;
+        moveIndex=index;
+        try{previewMove();}catch(Exception e){editError(e);}
     }
 
     private TextView status, offlineStatus, mileage;
@@ -722,7 +715,7 @@ public class MainActivity extends Activity {
         registerReceiver(routeChanged,new android.content.IntentFilter("com.routebuilder.office.ROUTE_CHANGED"));
         MapLibre.getInstance(this);
         org.maplibre.android.log.Logger.setVerbosity(android.util.Log.VERBOSE);
-        logDebug("START v1.4.18 "+networkState());
+        logDebug("START v0.1.1 "+networkState());
 
         // Limit this application's concurrent HTTP requests and identify the client.
         Dispatcher dispatcher = new Dispatcher();
@@ -989,7 +982,7 @@ public class MainActivity extends Activity {
                 showRouteButton.setEnabled(true);
                 showRegionButton.setEnabled(true);
                 diagnosticButton.setEnabled(true);
-                status.setText("v1.4.18 • Import route JSON or select AM / PM / EX");
+                status.setText("v0.1.1 • Import route JSON to begin editing");
                 logDebug("STYLE ready sources="+style.getSources().size());
                 if (pendingSlot != null) showSavedRoute(pendingSlot);
                 else if(demoRouteShown) try {loadRoute(style,map);} catch(Exception e){logDebug("Demo restore "+e);}
@@ -1792,6 +1785,8 @@ public class MainActivity extends Activity {
     }
     private void installRoute(String raw) throws Exception {
         JSONObject route=RouteInstaller.validate(raw);
+        JSONArray imported=route.getJSONArray("stops");for(int i=0;i<imported.length();i++)imported.getJSONObject(i).put("original_index",i+1);
+        raw=route.toString();
         String slot=route.getString("route");
         android.util.AtomicFile file=new android.util.AtomicFile(new java.io.File(getFilesDir(),"route_"+slot+".json"));
         java.io.FileOutputStream out=file.startWrite();
@@ -2020,7 +2015,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){b.append("QUERY ERROR ").append(e).append("\n");}
     }
     private void inspectDatabase(String styleJson){
-        StringBuilder b=new StringBuilder("\nOFFLINE DATABASE READ-ONLY INSPECTION v1.4.18\n");
+        StringBuilder b=new StringBuilder("\nOFFLINE DATABASE READ-ONLY INSPECTION v0.1.1\n");
         try{
             JSONObject sources=new JSONObject(styleJson).optJSONObject("sources");
             b.append("CURRENT STYLE SOURCES: ").append(sources).append("\n");
