@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
     private boolean freshTruckFix(){
         return truckFix!=null&&android.os.SystemClock.elapsedRealtimeNanos()-truckFix.getElapsedRealtimeNanos()<15000000000L;
     }
-    private boolean truckGpsEnabled(){return prefs().getBoolean("truck_gps_enabled",false);}
+    private boolean truckGpsEnabled(){return false;}
     private void applyTruckGpsSetting(boolean enabled){
         prefs().edit().putBoolean("truck_gps_enabled",enabled).apply();
         if(!enabled){
@@ -283,7 +283,7 @@ public class MainActivity extends Activity {
             TextView address=new TextView(this);address.setText(displayAddress(stop.optString("address")));address.setTextColor(Color.BLACK);
             address.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);address.setTextSize(fontSp);
             address.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);address.setPadding(dp(6),dp(6),dp(8),dp(6));address.setMinHeight(dp(rowDp));
-            address.setBackgroundColor(moveOriginal!=null&&i==moveIndex?0xFFE0C8F5:stop.optBoolean("deleted")?0xFFFCE1E1:moveOriginal==null&&i==nextStop?0xFF8DDC91:Color.WHITE);
+            address.setBackgroundColor(moveOriginal!=null&&i==moveIndex?0xFFE0C8F5:stop.optBoolean("deleted")?0xFFFCE1E1:Color.WHITE);
             if(stop.optBoolean("deleted")){address.setTextColor(0xFFBC2222);address.setPaintFlags(address.getPaintFlags()|Paint.STRIKE_THRU_TEXT_FLAG);}
             row.addView(address,new LinearLayout.LayoutParams(0,-2,1));
             address.setOnClickListener(v->selectDelivery(index,false));
@@ -418,12 +418,23 @@ public class MainActivity extends Activity {
         bounded.put(new JSONObject().put("stops",new JSONArray(stops.toString())).put("next",nextStop));
         route.put("edit_history",bounded).put("original_legs",originalLegs(route));
     }
+    private JSONObject officeLeg(JSONObject route,JSONObject a,JSONObject b)throws Exception{
+        JSONArray base=route.optJSONArray("office_stops");
+        if(base!=null){
+            List<JSONObject> nodes=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
+            for(int i=0;i<base.length();i++)nodes.add(base.getJSONObject(i));if(shop!=null)nodes.add(shop);
+            JSONArray legs=originalLegs(route);
+            for(int i=0;i+1<nodes.size()&&i<legs.length();i++)if(sameOfficePoint(a,nodes.get(i))&&sameOfficePoint(b,nodes.get(i+1)))return legs.getJSONObject(i);
+        }
+        return draftLeg(a,b);
+    }
+    private boolean sameOfficePoint(JSONObject a,JSONObject b){return a.optDouble("lat")==b.optDouble("lat")&&a.optDouble("lon")==b.optDouble("lon");}
     private void saveEdited(JSONObject route,JSONArray stops,int next)throws Exception{
         if(stops.length()==0)throw new Exception("Keep at least one delivery; mark the last delivery deleted instead");
         JSONArray legs=new JSONArray();List<JSONObject> nodes=new ArrayList<>();
         JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
         for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
-        for(int i=0;i<nodes.size()-1;i++)legs.put(draftLeg(nodes.get(i),nodes.get(i+1)));
+        for(int i=0;i<nodes.size()-1;i++)legs.put(officeLeg(route,nodes.get(i),nodes.get(i+1)));
         route.put("stops",stops).put("legs",legs);
         String raw=route.toString();RouteInstaller.validate(raw);
         String slot=route.getString("route");android.util.AtomicFile file=RouteInstaller.file(this,slot);
@@ -473,7 +484,7 @@ public class MainActivity extends Activity {
             rootFrame.addView(moveBar,lp);
             moveUp=new Button(this);moveUp.setText("↑");moveUp.setTextSize(26);moveBar.addView(moveUp);wireMoveArrow(moveUp,-1);
             moveDown=new Button(this);moveDown.setText("↓");moveDown.setTextSize(26);moveBar.addView(moveDown);wireMoveArrow(moveDown,1);
-            Button save=new Button(this);save.setText("Save");moveBar.addView(save);save.setOnClickListener(v->finishMove(true));
+            Button save=new Button(this);save.setText("Deselect");moveBar.addView(save);save.setOnClickListener(v->finishMove(false));
             Button cancel=new Button(this);cancel.setText("Cancel");moveBar.addView(cancel);cancel.setOnClickListener(v->finishMove(false));
             previewMove();
         }catch(Exception e){clearMove();editError(e);}
@@ -482,7 +493,7 @@ public class MainActivity extends Activity {
         b.setOnClickListener(v->stepMove(direction));
         b.setOnTouchListener(new android.view.View.OnTouchListener(){
             boolean repeated;
-            final Runnable repeat=new Runnable(){public void run(){if(moveOriginal==null)return;repeated=true;stepMove(direction);if(moveIndex+direction>=0&&moveIndex+direction<moveStops.length())moveHandler.postDelayed(this,160);}};
+            final Runnable repeat=new Runnable(){public void run(){if(moveOriginal==null)return;repeated=true;stepMove(direction);if(moveOriginal!=null&&moveIndex+direction>=0&&moveIndex+direction<moveStops.length())moveHandler.postDelayed(this,160);}};
             public boolean onTouch(android.view.View v,android.view.MotionEvent e){
                 switch(e.getActionMasked()){
                 case android.view.MotionEvent.ACTION_DOWN:repeated=false;moveHandler.postDelayed(repeat,450);return false;
@@ -495,7 +506,7 @@ public class MainActivity extends Activity {
     private void stepMove(int direction){
         if(moveOriginal==null)return;
         int target=moveIndex+direction;if(target<0||target>=moveStops.length())return;
-        try{Object a=moveStops.get(moveIndex),b=moveStops.get(target);moveStops.put(moveIndex,b);moveStops.put(target,a);moveIndex=target;previewMove();}catch(Exception e){editError(e);}
+        try{Object a=moveStops.get(moveIndex),b=moveStops.get(target);moveStops.put(moveIndex,b);moveStops.put(target,a);moveIndex=target;finishMove(true);}catch(Exception e){editError(e);}
     }
     private void previewMove()throws Exception{
         renderDeliveryRows(deliveryScroll.getScrollY());
@@ -503,7 +514,7 @@ public class MainActivity extends Activity {
         deliveryScroll.post(()->{if(moveOriginal==null||moveIndex!=selected)return;android.view.View row=deliveryRows.getChildAt(selected*2);if(row!=null){int y=deliveryScroll.getScrollY();if(row.getTop()<y)deliveryScroll.scrollTo(0,row.getTop());else if(row.getBottom()>y+deliveryScroll.getHeight())deliveryScroll.scrollTo(0,row.getBottom()-deliveryScroll.getHeight());}});
         updateMoveMarkers(moveStops,moveIndex);
         moveUp.setEnabled(moveIndex>0);moveDown.setEnabled(moveIndex<moveStops.length()-1);
-        status.setText("Editing delivery "+(moveIndex+1)+" of "+moveStops.length()+" • original road line");
+        status.setText("Editing delivery "+(moveIndex+1)+" of "+moveStops.length()+" • tap destination position");
     }
     private void updateMoveMarkers(JSONArray stops,int selected)throws Exception{
         if(readyStyle==null)return;
@@ -533,14 +544,14 @@ public class MainActivity extends Activity {
         clearMove();
         try{updateMoveMarkers(expected.getJSONArray("stops"),-1);renderDeliveryRows(scroll);}catch(Exception e){editError(e);}
         if(!save)status.setText("Editing cancelled • saved order unchanged");
-        if(save)try{JSONObject route=currentForEdit(expected);rememberEdit(route);saveEdited(route,edited,0);status.setText("Order saved • original road line — recalculation pending");}catch(Exception e){editError(e);}
+        if(save)try{JSONObject route=currentForEdit(expected);rememberEdit(route);saveEdited(route,edited,0);status.setText("Order saved • dashed links need road routing");}catch(Exception e){editError(e);}
     }
 
     private void deliveryOptions(int index){
         if(moveOriginal!=null)return;
         JSONObject expected=deliveryRoute;if(expected==null)return;
         JSONObject s=expected.optJSONArray("stops").optJSONObject(index);if(s==null)return;
-        String[] options={"Navigate","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options"};
+        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options"};
         new android.app.AlertDialog.Builder(this).setTitle((index+1)+" — "+s.optString("address")).setItems(options,(d,w)->{
             if(expected!=deliveryRoute)return;
             if(w==0){selectDelivery(index,false);return;}
@@ -637,8 +648,8 @@ public class MainActivity extends Activity {
         if(deliveryRoute==null)return;
         if(moveOriginal==null){beginMove(index);return;}
         if(index<0||index>=moveStops.length())return;
-        moveIndex=index;
-        try{previewMove();}catch(Exception e){editError(e);}
+        if(index==moveIndex){finishMove(false);return;}
+        try{Object selected=moveStops.get(moveIndex);JSONArray reordered=new JSONArray();for(int i=0;i<moveStops.length();i++)if(i!=moveIndex)reordered.put(moveStops.get(i));JSONArray result=new JSONArray();int j=0;for(int i=0;i<moveStops.length();i++)result.put(i==index?selected:reordered.get(j++));moveStops=result;finishMove(true);}catch(Exception e){editError(e);}
     }
 
     private TextView status, offlineStatus, mileage;
@@ -715,7 +726,7 @@ public class MainActivity extends Activity {
         registerReceiver(routeChanged,new android.content.IntentFilter("com.routebuilder.office.ROUTE_CHANGED"));
         MapLibre.getInstance(this);
         org.maplibre.android.log.Logger.setVerbosity(android.util.Log.VERBOSE);
-        logDebug("START v0.1.1 "+networkState());
+        logDebug("START v0.1.2 "+networkState());
 
         // Limit this application's concurrent HTTP requests and identify the client.
         Dispatcher dispatcher = new Dispatcher();
@@ -787,12 +798,12 @@ public class MainActivity extends Activity {
             slotButtons.put(slot,b);
             b.setText(RouteInstaller.label(this,slot));
             styleMenuButton(b);
-            slots.addView(b, new LinearLayout.LayoutParams(-1,-2));
+            // Office: truck slot buttons hidden; storage format retained.
             b.setOnClickListener(v -> {hideControls();showSavedRoute(slot);});
         }
         Button importButton = new Button(this);
         importButton.setText("Import");
-        maintenance.addView(importButton);
+        slots.addView(importButton);
         importButton.setOnClickListener(v -> {
             android.content.Intent pick = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
             pick.addCategory(android.content.Intent.CATEGORY_OPENABLE);
@@ -800,7 +811,9 @@ public class MainActivity extends Activity {
             startActivityForResult(pick, IMPORT_ROUTE);
         });
         controls.addView(slots);
-        Button editRoute=new Button(this);editRoute.setText("Undo / Restore route");maintenance.addView(editRoute);editRoute.setOnClickListener(v->routeEditMenu());
+        Button officeUndo=new Button(this);officeUndo.setText("Undo last move");slots.addView(officeUndo);officeUndo.setOnClickListener(v->{if(deliveryRoute!=null)restoreEdit(deliveryRoute,false);});
+        Button officeReset=new Button(this);officeReset.setText("Reset original order");slots.addView(officeReset);officeReset.setOnClickListener(v->{if(deliveryRoute!=null)new android.app.AlertDialog.Builder(this).setMessage("Restore original imported order?").setNegativeButton("Cancel",null).setPositiveButton("Reset",(d,w)->restoreEdit(deliveryRoute,true)).show();});
+        Button editRoute=new Button(this);editRoute.setText("Undo / Restore route");slots.addView(editRoute);editRoute.setOnClickListener(v->routeEditMenu());
         showRegionButton = new Button(this);
         showRegionButton.setText("Show selected region (AFTER disconnecting)");
         showRegionButton.setEnabled(false);
@@ -853,14 +866,14 @@ public class MainActivity extends Activity {
         Button reload=new Button(this);reload.setText("Reload Map");maintenance.addView(reload);reload.setOnClickListener(v->reloadMap());
         android.widget.Switch gpsSwitch=new android.widget.Switch(this);
         gpsSwitch.setText("Live truck location");gpsSwitch.setTextColor(Color.WHITE);gpsSwitch.setPadding(dp(12),dp(8),dp(12),dp(8));gpsSwitch.setMinHeight(dp(48));gpsSwitch.setChecked(truckGpsEnabled());
-        maintenance.addView(gpsSwitch,0);
+        // Office: GPS control omitted.
         gpsSwitch.setOnCheckedChangeListener((button,checked)->applyTruckGpsSetting(checked));
         Button display=new Button(this);display.setText("Display settings");maintenance.addView(display);display.setOnClickListener(v->showMarkerSettings());
         Button settings=new Button(this); settings.setText("Settings");styleMenuButton(settings);
         settings.setOnClickListener(v -> {slots.setVisibility(android.view.View.GONE);settings.setVisibility(android.view.View.GONE);maintenance.setVisibility(android.view.View.VISIBLE);}); controls.addView(settings);
         Button back=new Button(this);back.setText("Back to routes");maintenance.addView(back,0);back.setOnClickListener(v->{maintenance.setVisibility(android.view.View.GONE);slots.setVisibility(android.view.View.VISIBLE);settings.setVisibility(android.view.View.VISIBLE);});
         menuButtonReset = () -> {maintenance.setVisibility(android.view.View.GONE);slots.setVisibility(android.view.View.VISIBLE);settings.setVisibility(android.view.View.VISIBLE);};
-        deleteExButton=new Button(this);deleteExButton.setText("Delete EX Route");maintenance.addView(deleteExButton);
+        deleteExButton=new Button(this);deleteExButton.setText("Delete EX Route");// Office: EX deletion hidden.
         deleteExButton.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Delete EX route?").setMessage("This removes the saved EX route from this tablet.").setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{deleteEx(false);refreshSlotLabels();}).show());
         Button exportButton=new Button(this); exportButton.setText("Export Debug Log / Database Diagnostics");
         exportButton.setOnClickListener(v -> exportDebug()); maintenance.addView(exportButton);
@@ -982,7 +995,7 @@ public class MainActivity extends Activity {
                 showRouteButton.setEnabled(true);
                 showRegionButton.setEnabled(true);
                 diagnosticButton.setEnabled(true);
-                status.setText("v0.1.1 • Import route JSON to begin editing");
+                status.setText("v0.1.2 • Import route JSON to begin editing");
                 logDebug("STYLE ready sources="+style.getSources().size());
                 if (pendingSlot != null) showSavedRoute(pendingSlot);
                 else if(demoRouteShown) try {loadRoute(style,map);} catch(Exception e){logDebug("Demo restore "+e);}
@@ -1195,7 +1208,7 @@ public class MainActivity extends Activity {
         }
         Button resetList=new Button(this);resetList.setText("Reset list position");panel.addView(resetList);
         resetList.setOnClickListener(v->{nextStop=0;prefs().edit().putInt("next_"+deliveryKey,0).putInt("scroll_"+deliveryKey,0).apply();renderDeliveryRows(0);});
-        Button navSettings=new Button(this);navSettings.setText("Navigation settings");panel.addView(navSettings);navSettings.setOnClickListener(v->showNavigationSettings());
+        Button navSettings=new Button(this);navSettings.setText("Navigation settings");/* Office: navigation settings hidden. */navSettings.setOnClickListener(v->showNavigationSettings());
         new android.app.AlertDialog.Builder(this).setTitle("Display settings").setView(panel).setPositiveButton("Done",null).show();
     }
 
@@ -1809,7 +1822,7 @@ public class MainActivity extends Activity {
             pendingSlot=slot;
             demoRouteShown=false;
             if(readyStyle==null || readyMap==null) return;
-            JSONArray stops=route.getJSONArray("stops"), legs=originalLegs(route);
+            JSONArray stops=route.getJSONArray("stops"), legs=route.getJSONArray("legs");
             List<Feature> markers=new ArrayList<>(), lines=new ArrayList<>(), unrouted=new ArrayList<>();
             LatLngBounds.Builder bounds=new LatLngBounds.Builder();
             clearRouteLayers(readyStyle);
@@ -1884,7 +1897,7 @@ public class MainActivity extends Activity {
             status.setText(RouteInstaller.label(this,slot)+" • "+(deleted==0?stops.length()+" stops":(stops.length()-deleted)+" active\n"+deleted+" deleted"));
             status.setGravity(Gravity.LEFT);
             long minutes=Math.round(seconds/60.0);
-            mileage.setText((route.has("original_legs")?"Original: "+String.format(Locale.US,"%.1f mi",meters/1609.344):unrouted.isEmpty()?String.format(Locale.US,"%.1f mi",meters/1609.344):"Partial: "+String.format(Locale.US,"%.1f mi",meters/1609.344))+"\n"+(timeKnown?(minutes/60>0?minutes/60+" hr ":"")+minutes%60+" min":"Time unavailable")+"\n"+("here".equals(route.optString("provider"))?"HERE":"TomTom"));
+            mileage.setText((unrouted.isEmpty()?String.format(Locale.US,"%.1f mi",meters/1609.344):"Partial: "+String.format(Locale.US,"%.1f mi",meters/1609.344))+"\n"+(timeKnown?(minutes/60>0?minutes/60+" hr ":"")+minutes%60+" min":"Time unavailable")+"\n"+("here".equals(route.optString("provider"))?"HERE":"TomTom"));
             populateDelivery(route,slot);
             saveView();
             logDebug("ROUTE "+slot+" stops="+stops.length()+" markers="+markers.size()+" points="+points);
@@ -2015,7 +2028,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){b.append("QUERY ERROR ").append(e).append("\n");}
     }
     private void inspectDatabase(String styleJson){
-        StringBuilder b=new StringBuilder("\nOFFLINE DATABASE READ-ONLY INSPECTION v0.1.1\n");
+        StringBuilder b=new StringBuilder("\nOFFLINE DATABASE READ-ONLY INSPECTION v0.1.2\n");
         try{
             JSONObject sources=new JSONObject(styleJson).optJSONObject("sources");
             b.append("CURRENT STYLE SOURCES: ").append(sources).append("\n");
