@@ -220,17 +220,19 @@ public class MainActivity extends Activity {
         deliveryGrab.setTextColor(Color.WHITE);deliveryGrab.setBackgroundColor(0xFF34434F);
         FrameLayout.LayoutParams gp=new FrameLayout.LayoutParams(dp(36),dp(100),Gravity.RIGHT|Gravity.CENTER_VERTICAL);
         frame.addView(deliveryGrab,gp);wireGrab(deliveryGrab);
+        createMoveBar(frame);
         deliveryPanel.setVisibility(android.view.View.GONE);deliveryGrab.setVisibility(android.view.View.GONE);
         frame.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,orr,ob)->{if(r-l!=orr-ol || b-t!=ob-ot)layoutDeliveryPanel();});
     }
     private void layoutDeliveryPanel(){
         if(rootFrame==null || deliveryPanel==null)return;
         int w=rootFrame.getWidth();if(w<=0)return;
-        int width=Math.min(Math.max(dp(140),panelDp==0?(int)(w*.22):dp(panelDp)),Math.max(dp(140),w-dp(72)));
+        int width=Math.min(Math.max(dp(140),panelDp==0?(int)(w*.22):dp(panelDp)),Math.max(dp(140),w-dp(245)));
         FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)deliveryPanel.getLayoutParams();lp.width=width;deliveryPanel.setLayoutParams(lp);
         FrameLayout.LayoutParams gp=(FrameLayout.LayoutParams)deliveryGrab.getLayoutParams();gp.rightMargin=panelCollapsed?0:width;deliveryGrab.setLayoutParams(gp);
         deliveryPanel.setVisibility(deliveryRoute!=null&&!panelCollapsed?android.view.View.VISIBLE:android.view.View.GONE);
         deliveryGrab.setVisibility(deliveryRoute!=null?android.view.View.VISIBLE:android.view.View.GONE);
+        if(moveBar!=null){FrameLayout.LayoutParams bp=(FrameLayout.LayoutParams)moveBar.getLayoutParams();bp.rightMargin=panelCollapsed?0:width;moveBar.setLayoutParams(bp);moveBar.setVisibility(deliveryRoute==null?android.view.View.GONE:android.view.View.VISIBLE);updateMoveButtons();}
     }
     private void wireGrab(android.view.View v){
         v.setOnTouchListener(new android.view.View.OnTouchListener(){
@@ -470,22 +472,63 @@ public class MainActivity extends Activity {
     private JSONArray moveStops;
     private int moveFrom=-1,moveIndex=-1,moveScroll;
     private LinearLayout moveBar;
-    private Button moveUp,moveDown;
+    private Button moveUp,moveDown,moveUndo;
     private final android.os.Handler moveHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final String[] ROUTING_MODES={"TomTom only","HERE only","TomTom → HERE","HERE → TomTom"};
+    private int routingMode(){return Math.max(0,Math.min(3,prefs().getInt("routing_mode",0)));}
+    private void chooseRoutingMode(){
+        new android.app.AlertDialog.Builder(this).setTitle("Routing provider (live routing in v0.1.4)").setSingleChoiceItems(ROUTING_MODES,routingMode(),(d,w)->{prefs().edit().putInt("routing_mode",w).apply();d.dismiss();Toast.makeText(this,ROUTING_MODES[w]+" selected",Toast.LENGTH_SHORT).show();}).setNegativeButton("Cancel",null).show();
+    }
+    private void showRoutingSettings(){
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(8));
+        Spinner mode=new Spinner(this);mode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,ROUTING_MODES));mode.setSelection(routingMode());panel.addView(mode);
+        TextView note=new TextView(this);note.setText("Live routing and API key testing will be enabled in v0.1.4. Keys are stored encrypted on this device.");panel.addView(note);
+        android.widget.EditText tt=routingKeyField(panel,"TomTom API key","tomtom_key");
+        android.widget.EditText here=routingKeyField(panel,"HERE API key","here_key");
+        android.widget.Switch auto=new android.widget.Switch(this);auto.setText("Automatic recalculation");auto.setChecked(prefs().getBoolean("routing_auto",true));panel.addView(auto);
+        new android.app.AlertDialog.Builder(this).setTitle("Routing Settings").setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{String t=encryptRoutingKey(tt.getText().toString().trim()),h=encryptRoutingKey(here.getText().toString().trim());prefs().edit().putString("tomtom_key",t).putString("here_key",h).putInt("routing_mode",mode.getSelectedItemPosition()).putBoolean("routing_auto",auto.isChecked()).apply();}catch(Exception ex){Toast.makeText(this,"Unable to save routing keys",Toast.LENGTH_LONG).show();}}).show();
+    }
+    private android.widget.EditText routingKeyField(LinearLayout panel,String label,String name){
+        TextView title=new TextView(this);title.setText(label);panel.addView(title);
+        android.widget.EditText field=new android.widget.EditText(this);field.setSingleLine(true);field.setInputType(129);try{field.setText(decryptRoutingKey(prefs().getString(name,"")));}catch(Exception e){Toast.makeText(this,"Saved key unavailable",Toast.LENGTH_SHORT).show();}panel.addView(field);return field;
+    }
+    private javax.crypto.SecretKey routingSecret()throws Exception{
+        java.security.KeyStore ks=java.security.KeyStore.getInstance("AndroidKeyStore");ks.load(null);
+        String alias="office_routing_keys";if(!ks.containsAlias(alias)){javax.crypto.KeyGenerator gen=javax.crypto.KeyGenerator.getInstance("AES","AndroidKeyStore");gen.init(new android.security.keystore.KeyGenParameterSpec.Builder(alias,3).setBlockModes("GCM").setEncryptionPaddings("NoPadding").build());gen.generateKey();}
+        return (javax.crypto.SecretKey)ks.getKey(alias,null);
+    }
+    private String encryptRoutingKey(String value)throws Exception{
+        if(value.isEmpty())return "";javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,routingSecret());return android.util.Base64.encodeToString(cipher.getIV(),2)+":"+android.util.Base64.encodeToString(cipher.doFinal(value.getBytes(StandardCharsets.UTF_8)),2);
+    }
+    private String decryptRoutingKey(String value)throws Exception{
+        if(value.isEmpty())return "";String[] parts=value.split(":",2);javax.crypto.Cipher cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");cipher.init(javax.crypto.Cipher.DECRYPT_MODE,routingSecret(),new javax.crypto.spec.GCMParameterSpec(128,android.util.Base64.decode(parts[0],2)));return new String(cipher.doFinal(android.util.Base64.decode(parts[1],2)),StandardCharsets.UTF_8);
+    }
+    private void createMoveBar(FrameLayout frame){
+        moveBar=new LinearLayout(this);moveBar.setBackgroundColor(0xFF34434F);
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);lp.bottomMargin=dp(56);
+        frame.addView(moveBar,lp);
+        toolbarButton("Start Over",90).setOnClickListener(v->{if(deliveryRoute==null)return;new android.app.AlertDialog.Builder(this).setMessage("Restore original imported order?").setNegativeButton("Cancel",null).setPositiveButton("Restore",(d,w)->{finishMove(false);restoreEdit(deliveryRoute,true);}).show();});
+        moveUp=toolbarButton("↑",44);moveDown=toolbarButton("↓",44);wireMoveArrow(moveUp,-1);wireMoveArrow(moveDown,1);
+        moveUndo=toolbarButton("Undo",65);moveUndo.setOnClickListener(v->{finishMove(false);if(deliveryRoute!=null)restoreEdit(deliveryRoute,false);});
+        moveBar.setVisibility(android.view.View.GONE);updateMoveButtons();
+    }
+    private Button toolbarButton(String label,int width){
+        Button b=new Button(this);b.setText(label);b.setTextSize(12);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(0,0,0,0);moveBar.addView(b,new LinearLayout.LayoutParams(dp(width),dp(48)));return b;
+    }
+    private void updateMoveButtons(){
+        if(moveUp==null)return;
+        moveUp.setEnabled(moveOriginal!=null&&moveIndex>0);
+        moveDown.setEnabled(moveOriginal!=null&&moveStops!=null&&moveIndex<moveStops.length()-1);
+        JSONArray history=deliveryRoute==null?null:deliveryRoute.optJSONArray("edit_history");
+        moveUndo.setEnabled(history!=null&&history.length()>0);
+    }
     private void beginMove(int index){
         if(moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null)return;
         try{
             moveOriginal=deliveryRoute;moveStops=new JSONArray(deliveryRoute.getJSONArray("stops").toString());
             for(int i=0;i<moveStops.length();i++){JSONObject s=moveStops.getJSONObject(i);if(!s.has("original_index"))s.put("original_index",i+1);}
             moveFrom=moveIndex=index;moveScroll=deliveryScroll.getScrollY();
-            panelCollapsed=false;layoutDeliveryPanel();hideControls();
-            moveBar=new LinearLayout(this);moveBar.setBackgroundColor(0xFF34434F);
-            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);
-            rootFrame.addView(moveBar,lp);
-            moveUp=new Button(this);moveUp.setText("↑");moveUp.setTextSize(26);moveBar.addView(moveUp);wireMoveArrow(moveUp,-1);
-            moveDown=new Button(this);moveDown.setText("↓");moveDown.setTextSize(26);moveBar.addView(moveDown);wireMoveArrow(moveDown,1);
-            Button save=new Button(this);save.setText("Deselect");moveBar.addView(save);save.setOnClickListener(v->finishMove(false));
-            Button cancel=new Button(this);cancel.setText("Cancel");moveBar.addView(cancel);cancel.setOnClickListener(v->finishMove(false));
+            hideControls();
             previewMove();
         }catch(Exception e){clearMove();editError(e);}
     }
@@ -535,8 +578,8 @@ public class MainActivity extends Activity {
     }
     private void clearMove(){
         moveHandler.removeCallbacksAndMessages(null);
-        if(moveBar!=null){rootFrame.removeView(moveBar);moveBar=null;}
         moveOriginal=null;moveStops=null;moveFrom=moveIndex=-1;
+        updateMoveButtons();
     }
     private void finishMove(boolean save){
         if(moveOriginal==null)return;
@@ -751,7 +794,7 @@ public class MainActivity extends Activity {
         mapView = new MapView(this);
         frame.addView(mapView);
         status = new TextView(this);
-        status.setText("MapLibre Office Builder v0.1.0 • AM / PM / EX");
+        status.setText("MapLibre Office Builder v0.1.3");
         status.setTextColor(Color.RED);
         status.setBackgroundColor(0xBB182A36);
         status.setPadding(18, 12, 18, 12);
@@ -764,6 +807,7 @@ public class MainActivity extends Activity {
         header.addView(status,new LinearLayout.LayoutParams(-2,-2));
         mileage=new TextView(this); mileage.setTextColor(Color.WHITE); mileage.setGravity(Gravity.LEFT); mileage.setPadding(12,12,18,12);
         header.addView(mileage,new LinearLayout.LayoutParams(-2,-2));
+        mileage.setOnClickListener(v->chooseRoutingMode());
         frame.addView(header,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.LEFT));
         compass=new Button(this);
         compass.setAllCaps(false);
@@ -792,7 +836,7 @@ public class MainActivity extends Activity {
         // Demo route is no longer exposed in the UI.
         LinearLayout slots = new LinearLayout(this);
         slots.setOrientation(LinearLayout.VERTICAL);
-        menuDate=new TextView(this);menuDate.setTextColor(Color.WHITE);menuDate.setGravity(Gravity.CENTER);menuDate.setTextSize(18);menuDate.setTypeface(null,android.graphics.Typeface.BOLD);menuDate.setPadding(0,dp(8),0,dp(8));slots.addView(menuDate);
+        menuDate=new TextView(this);menuDate.setTextColor(Color.WHITE);menuDate.setGravity(Gravity.CENTER);menuDate.setTextSize(18);menuDate.setTypeface(null,android.graphics.Typeface.BOLD);menuDate.setPadding(0,dp(8),0,dp(8));menuDate.setText("Office Route Builder");slots.addView(menuDate);
         for (String slot : routeSlots) {
             Button b = new Button(this);
             slotButtons.put(slot,b);
@@ -801,8 +845,9 @@ public class MainActivity extends Activity {
             // Office: truck slot buttons hidden; storage format retained.
             b.setOnClickListener(v -> {hideControls();showSavedRoute(slot);});
         }
+        Button getRoute=new Button(this);getRoute.setText("Get New Route");slots.addView(getRoute);getRoute.setOnClickListener(v->{hideControls();android.content.Intent request=new android.content.Intent("com.routebuilder.office.REQUEST_ROUTE");request.setPackage("net.dinglisch.android.taskerm");sendBroadcast(request);status.setText("Route requested from Tasker");});
         Button importButton = new Button(this);
-        importButton.setText("Import");
+        importButton.setText("Import Route");
         slots.addView(importButton);
         importButton.setOnClickListener(v -> {
             android.content.Intent pick = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
@@ -811,9 +856,8 @@ public class MainActivity extends Activity {
             startActivityForResult(pick, IMPORT_ROUTE);
         });
         controls.addView(slots);
-        Button officeUndo=new Button(this);officeUndo.setText("Undo last move");slots.addView(officeUndo);officeUndo.setOnClickListener(v->{if(deliveryRoute!=null)restoreEdit(deliveryRoute,false);});
-        Button officeReset=new Button(this);officeReset.setText("Reset original order");slots.addView(officeReset);officeReset.setOnClickListener(v->{if(deliveryRoute!=null)new android.app.AlertDialog.Builder(this).setMessage("Restore original imported order?").setNegativeButton("Cancel",null).setPositiveButton("Reset",(d,w)->restoreEdit(deliveryRoute,true)).show();});
-        Button editRoute=new Button(this);editRoute.setText("Undo / Restore route");slots.addView(editRoute);editRoute.setOnClickListener(v->routeEditMenu());
+        Button recalc=new Button(this);recalc.setText("Recalculate Route (v0.1.4)");recalc.setEnabled(false);slots.addView(recalc);
+        Button finish=new Button(this);finish.setText("Finish Editing (coming later)");finish.setEnabled(false);slots.addView(finish);
         showRegionButton = new Button(this);
         showRegionButton.setText("Show selected region (AFTER disconnecting)");
         showRegionButton.setEnabled(false);
@@ -868,6 +912,7 @@ public class MainActivity extends Activity {
         gpsSwitch.setText("Live truck location");gpsSwitch.setTextColor(Color.WHITE);gpsSwitch.setPadding(dp(12),dp(8),dp(12),dp(8));gpsSwitch.setMinHeight(dp(48));gpsSwitch.setChecked(truckGpsEnabled());
         // Office: GPS control omitted.
         gpsSwitch.setOnCheckedChangeListener((button,checked)->applyTruckGpsSetting(checked));
+        Button routing=new Button(this);routing.setText("Routing Settings");maintenance.addView(routing);routing.setOnClickListener(v->showRoutingSettings());
         Button display=new Button(this);display.setText("Display settings");maintenance.addView(display);display.setOnClickListener(v->showMarkerSettings());
         Button settings=new Button(this); settings.setText("Settings");styleMenuButton(settings);
         settings.setOnClickListener(v -> {slots.setVisibility(android.view.View.GONE);settings.setVisibility(android.view.View.GONE);maintenance.setVisibility(android.view.View.VISIBLE);}); controls.addView(settings);
@@ -995,7 +1040,7 @@ public class MainActivity extends Activity {
                 showRouteButton.setEnabled(true);
                 showRegionButton.setEnabled(true);
                 diagnosticButton.setEnabled(true);
-                status.setText("v0.1.2 • Import route JSON to begin editing");
+                status.setText("v0.1.3 • Import route JSON to begin editing");
                 logDebug("STYLE ready sources="+style.getSources().size());
                 if (pendingSlot != null) showSavedRoute(pendingSlot);
                 else if(demoRouteShown) try {loadRoute(style,map);} catch(Exception e){logDebug("Demo restore "+e);}
@@ -2182,7 +2227,7 @@ public class MainActivity extends Activity {
  }
  private void refreshSlotLabels(){
      deleteEx(true);
-     if(menuDate!=null)menuDate.setText(java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d",java.util.Locale.US)));
+     if(menuDate!=null)menuDate.setText("Office Route Builder");
      for(String s:routeSlots){Button b=slotButtons.get(s);if(b!=null){b.setText(RouteInstaller.label(this,s));if("EX".equals(s))b.setVisibility(hasRoute(s)?android.view.View.VISIBLE:android.view.View.GONE);}}
      if(deleteExButton!=null)deleteExButton.setVisibility(hasRoute("EX")?android.view.View.VISIBLE:android.view.View.GONE);
  }
