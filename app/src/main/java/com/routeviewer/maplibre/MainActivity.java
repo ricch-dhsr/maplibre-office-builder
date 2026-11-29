@@ -598,7 +598,7 @@ public class MainActivity extends Activity {
     private void showProviderOptions(String provider){
         boolean tt=provider.equals("tomtom");JSONObject old=officeOptions(provider);
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(12));
-        ScrollView scroll=new ScrollView(this);scroll.addView(panel);
+        android.widget.ScrollView scroll=new android.widget.ScrollView(this);scroll.addView(panel);
         String[] types=tt?new String[]{"fastest","shortest","short","eco"}:new String[]{"fast","short"};
         String[] labels=tt?new String[]{"Fastest","Shortest","Balanced","Eco"}:new String[]{"Fastest","Shortest"};
         officeLabel(panel,"Route type");Spinner type=new Spinner(this);type.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,labels));type.setSelection(Math.max(0,java.util.Arrays.asList(types).indexOf(old.optString("type",types[0]))));panel.addView(type);
