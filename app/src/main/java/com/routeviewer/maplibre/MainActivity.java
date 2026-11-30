@@ -117,6 +117,7 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
         if(request==GPS_PERMISSION)startTruckGps(false);
+        if(request==EXPORT_PERMISSION){if(results.length>0&&results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)finishOfficeRoute();else if(deliveryRoute!=null)officeFinishError(deliveryRoute,null,new Exception("Storage permission denied"));}
     }
     private void setFollowTruck(boolean follow){
         followTruck=follow&&truckGpsEnabled();
@@ -560,6 +561,84 @@ public class MainActivity extends Activity {
             synchronized(RouteInstaller.class){currentForEdit(expected);writeOfficeRoute(result);}
             refreshOfficeRoute(result.getString("route"));
         }catch(Exception e){status.setText("Routing result not saved • route changed");}
+    }
+    private static final int EXPORT_PERMISSION=7821;
+    private void finishOfficeRoute(){
+        if(deliveryRoute==null){Toast.makeText(this,"No route loaded",Toast.LENGTH_SHORT).show();return;}
+        if(shapeDragRoute!=null||moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null){Toast.makeText(this,"Complete the current edit first",Toast.LENGTH_SHORT).show();return;}
+        if(checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},EXPORT_PERMISSION);return;
+        }
+        final JSONObject expected=deliveryRoute;
+        try{
+            final JSONObject route=currentForEdit(expected);
+            String name=route.getString("list_name").trim();
+            if(name.isEmpty()||name.equals(".")||name.equals("..")||name.contains("/")||name.contains("\\")||name.indexOf(0)>=0)throw new Exception("Invalid list name");
+            final java.io.File destination=new java.io.File(new java.io.File(Environment.getExternalStorageDirectory(),"OO Map App"),name.endsWith(".json")?name:name+".json");
+            JSONArray old=route.getJSONArray("stops"),active=new JSONArray();
+            for(int i=0;i<old.length();i++){JSONObject stop=old.getJSONObject(i);if(!stop.optBoolean("deleted"))active.put(stop);}
+            if(active.length()==0)throw new Exception("No active deliveries");
+            boolean removed=active.length()!=old.length();
+            route.put("shaping_points",keepShapes(route,active)).put("stops",active);
+            final boolean recalculate=removed||!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
+            cancelRouting();final long generation=routingGeneration;
+            final int mode=routingMode();
+            final String tt=recalculate?decryptRoutingKey(prefs().getString("tomtom_key","")):"",here=recalculate?decryptRoutingKey(prefs().getString("here_key","")):"";
+            final JSONObject ttOptions=officeOptions("tomtom"),hereOptions=officeOptions("here");
+            status.setText("Finishing route…");
+            new Thread(()->{
+                try{
+                    JSONObject result=route;
+                    if(recalculate){
+                        String[] providers=mode==0?new String[]{"tomtom"}:mode==1?new String[]{"here"}:mode==2?new String[]{"tomtom","here"}:new String[]{"here","tomtom"};
+                        Exception last=null;boolean ok=false;
+                        for(String provider:providers){
+                            if(generation!=routingGeneration)return;
+                            try{result=calculateOfficeRoute(route,provider,provider.equals("tomtom")?tt:here,generation,provider.equals("tomtom")?ttOptions:hereOptions);ok=true;break;}catch(Exception e){last=e;}
+                        }
+                        if(!ok)throw new Exception("Final route calculation failed",last);
+                    }
+                    for(String key:new String[]{"edit_history","office_stops","original_legs","original_provider"})result.remove(key);
+                    JSONArray stops=result.getJSONArray("stops");
+                    for(int i=0;i<stops.length();i++){JSONObject stop=stops.getJSONObject(i);for(String key:new String[]{"deleted","added","edited","relocated","original_index"})stop.remove(key);}
+                    updateRouteSummary(result);
+                    if(!completeGeometry(result.getJSONArray("legs")))throw new Exception("Incomplete route geometry");
+                    final String raw=result.toString();final JSONObject finished=RouteInstaller.validate(raw);
+                    if(raw.getBytes(StandardCharsets.UTF_8).length>8*1024*1024)throw new Exception("Export exceeds 8 MB");
+                    routingHandler.post(()->{
+                        if(generation!=routingGeneration||deliveryRoute!=expected)return;
+                        try{
+                            synchronized(RouteInstaller.class){
+                                currentForEdit(expected);
+                                java.io.File dir=destination.getParentFile();
+                                if(!dir.isDirectory()&&!dir.mkdirs())throw new Exception("Cannot create export folder");
+                                java.io.File temp=java.io.File.createTempFile(".route-", ".tmp",dir);
+                                try{
+                                    try(java.io.FileOutputStream out=new java.io.FileOutputStream(temp)){out.write(raw.getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+                                    android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
+                                }finally{if(temp.exists())temp.delete();}
+                            }
+                            notifyOfficeFinished(finished,destination,true,"none");
+                            status.setText("Route saved • "+destination.getName());
+                            Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
+                        }catch(Exception e){officeFinishError(expected,destination,e);}
+                    });
+                }catch(Exception e){routingHandler.post(()->{if(generation==routingGeneration&&deliveryRoute==expected)officeFinishError(expected,destination,e);});}
+            },"office-export").start();
+        }catch(Exception e){officeFinishError(expected,null,e);}
+    }
+    private void officeFinishError(JSONObject route,java.io.File file,Exception e){
+        String error=e.getMessage()==null?"Export failed":e.getMessage();
+        status.setText("Finish failed • "+error);
+        notifyOfficeFinished(route,file,false,error);
+        Toast.makeText(this,error,Toast.LENGTH_LONG).show();
+    }
+    private void notifyOfficeFinished(JSONObject route,java.io.File file,boolean success,String error){
+        android.content.Intent intent=new android.content.Intent("com.routebuilder.office.ROUTE_FINISHED").setPackage("net.dinglisch.android.taskerm");
+        intent.putExtra("success",Boolean.toString(success));intent.putExtra("error",error);
+        intent.putExtra("route_file",file==null?"":file.getAbsolutePath());
+        for(String key:new String[]{"list_name","route","date","provider"})intent.putExtra(key,route.optString(key,""));
+        sendBroadcast(intent);
     }
     private void writeOfficeRoute(JSONObject route)throws Exception{
         android.util.AtomicFile file=RouteInstaller.file(this,route.getString("route"));java.io.FileOutputStream out=file.startWrite();
@@ -1058,7 +1137,7 @@ public class MainActivity extends Activity {
         });
         controls.addView(slots);
         Button recalc=new Button(this);recalc.setText("Recalculate Route");recalc.setOnClickListener(v->{hideControls();requestRouting();});slots.addView(recalc);
-        Button finish=new Button(this);finish.setText("Finish Editing (coming later)");finish.setEnabled(false);slots.addView(finish);
+        Button finish=new Button(this);finish.setText("Finish Editing");finish.setOnClickListener(v->{hideControls();finishOfficeRoute();});slots.addView(finish);
         showRegionButton = new Button(this);
         showRegionButton.setText("Show selected region (AFTER disconnecting)");
         showRegionButton.setEnabled(false);
