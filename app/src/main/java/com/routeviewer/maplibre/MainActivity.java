@@ -575,12 +575,24 @@ public class MainActivity extends Activity {
             String name=route.getString("list_name").trim();
             if(name.isEmpty()||name.equals(".")||name.equals("..")||name.contains("/")||name.contains("\\")||name.indexOf(0)>=0)throw new Exception("Invalid list name");
             final java.io.File destination=new java.io.File(new java.io.File(Environment.getExternalStorageDirectory(),"OO Map App"),name.endsWith(".json")?name:name+".json");
-            JSONArray old=route.getJSONArray("stops"),active=new JSONArray();
-            for(int i=0;i<old.length();i++){JSONObject stop=old.getJSONObject(i);if(!stop.optBoolean("deleted"))active.put(stop);}
-            if(active.length()==0)throw new Exception("No active deliveries");
-            boolean removed=active.length()!=old.length();
-            route.put("shaping_points",keepShapes(route,active)).put("stops",active);
-            final boolean recalculate=removed||!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
+            JSONArray old=route.getJSONArray("stops");
+            int count=route.optInt("original_stop_count",-1);
+            if(count<1||count!=old.length())throw new Exception("Original ticket count unavailable or changed; load original route again");
+            boolean[] seen=new boolean[count+1];
+            StringBuilder order=new StringBuilder(),addresses=new StringBuilder();
+            for(int i=0;i<old.length();i++){
+                JSONObject stop=old.getJSONObject(i);
+                int index=stop.optInt("original_index",-1);
+                if(stop.optBoolean("added")||index<1||index>count||seen[index])throw new Exception("Invalid original ticket indexes; load original route again");
+                seen[index]=true;
+                String address=stop.getString("address");
+                if(address.trim().isEmpty()||address.contains("\n")||address.contains("\r"))throw new Exception("Invalid address at stop "+(i+1));
+                if(i>0){order.append(',');addresses.append('\n');}
+                order.append(index);addresses.append(address);
+            }
+            final String newOrder=order.toString(),addressList=addresses.toString();
+            if(addressList.getBytes(StandardCharsets.UTF_8).length>128*1024)throw new Exception("Address list too large");
+            final boolean recalculate=!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
             cancelRouting();final long generation=routingGeneration;
             final int mode=routingMode();
             final String tt=recalculate?decryptRoutingKey(prefs().getString("tomtom_key","")):"",here=recalculate?decryptRoutingKey(prefs().getString("here_key","")):"";
@@ -598,9 +610,9 @@ public class MainActivity extends Activity {
                         }
                         if(!ok)throw new Exception("Final route calculation failed",last);
                     }
-                    for(String key:new String[]{"edit_history","office_stops","original_legs","original_provider"})result.remove(key);
+                    for(String key:new String[]{"edit_history","office_stops","original_legs","original_provider","original_stop_count"})result.remove(key);
                     JSONArray stops=result.getJSONArray("stops");
-                    for(int i=0;i<stops.length();i++){JSONObject stop=stops.getJSONObject(i);for(String key:new String[]{"deleted","added","edited","relocated","original_index"})stop.remove(key);}
+                    for(int i=0;i<stops.length();i++){JSONObject stop=stops.getJSONObject(i);for(String key:new String[]{"added","edited","relocated","original_index"})stop.remove(key);}
                     updateRouteSummary(result);
                     if(!completeGeometry(result.getJSONArray("legs")))throw new Exception("Incomplete route geometry");
                     final String raw=result.toString();final JSONObject finished=RouteInstaller.validate(raw);
@@ -618,7 +630,7 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
-                            notifyOfficeFinished(finished,destination,true,"none");
+                            notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList);
                             status.setText("Route saved • "+destination.getName());
                             Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
                         }catch(Exception e){officeFinishError(expected,destination,e);}
@@ -630,13 +642,14 @@ public class MainActivity extends Activity {
     private void officeFinishError(JSONObject route,java.io.File file,Exception e){
         String error=e.getMessage()==null?"Export failed":e.getMessage();
         status.setText("Finish failed • "+error);
-        notifyOfficeFinished(route,file,false,error);
+        notifyOfficeFinished(route,file,false,error,"","");
         Toast.makeText(this,error,Toast.LENGTH_LONG).show();
     }
-    private void notifyOfficeFinished(JSONObject route,java.io.File file,boolean success,String error){
+    private void notifyOfficeFinished(JSONObject route,java.io.File file,boolean success,String error,String newOrder,String addressList){
         android.content.Intent intent=new android.content.Intent("com.routebuilder.office.ROUTE_FINISHED").setPackage("net.dinglisch.android.taskerm");
         intent.putExtra("success",Boolean.toString(success));intent.putExtra("error",error);
         intent.putExtra("route_file",file==null?"":file.getAbsolutePath());
+        intent.putExtra("new_order",newOrder);intent.putExtra("address_list",addressList);
         for(String key:new String[]{"list_name","route","date","provider"})intent.putExtra(key,route.optString(key,""));
         sendBroadcast(intent);
     }
@@ -2123,7 +2136,7 @@ public class MainActivity extends Activity {
     }
     private void installRoute(String raw) throws Exception {
         JSONObject route=RouteInstaller.validate(raw);
-        JSONArray imported=route.getJSONArray("stops");for(int i=0;i<imported.length();i++)imported.getJSONObject(i).put("original_index",i+1);
+        RouteInstaller.assignOriginalIndexes(route);
         raw=route.toString();
         String slot=route.getString("route");
         android.util.AtomicFile file=new android.util.AtomicFile(new java.io.File(getFilesDir(),"route_"+slot+".json"));

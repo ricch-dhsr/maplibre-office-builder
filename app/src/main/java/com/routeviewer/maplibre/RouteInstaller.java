@@ -32,6 +32,11 @@ public class RouteInstaller extends BroadcastReceiver {
  for(int i=0;i<legs.length();i++){JSONObject l=legs.getJSONObject(i);long m=l.getJSONObject("summary").getLong("lengthInMeters");JSONArray pts=l.getJSONArray("points");if(m<0||(m>0&&pts.length()<2))throw new Exception("Invalid leg");for(int k=0;k<pts.length();k++){JSONObject p=pts.getJSONObject(k);point(p.getDouble("latitude"),p.getDouble("longitude"));}}
  return j;
  }
+ static void assignOriginalIndexes(JSONObject route)throws Exception{
+ JSONArray stops=route.getJSONArray("stops");
+ route.put("original_stop_count",stops.length());
+ for(int i=0;i<stops.length();i++)stops.getJSONObject(i).put("original_index",i+1);
+ }
  @Override public void onReceive(Context c,Intent intent){
  if(!ACTION.equals(intent.getAction()))return;
  PendingResult pending=goAsync();
@@ -41,7 +46,8 @@ public class RouteInstaller extends BroadcastReceiver {
  ByteArrayOutputStream bytes=new ByteArrayOutputStream();
  try(InputStream in=c.getContentResolver().openInputStream(uri)){if(in==null)throw new Exception("Cannot open file");byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1){if(bytes.size()+n>8*1024*1024)throw new Exception("File too large");bytes.write(b,0,n);}}
  JSONObject j=validate(bytes.toString("UTF-8"));slot=j.getString("route");date=j.getString("date");if(j.optJSONObject("shop")==null)throw new Exception("Shop required for automatic installation");
- synchronized(RouteInstaller.class){AtomicFile f=file(c,slot);FileOutputStream out=f.startWrite();try{out.write(bytes.toByteArray());f.finishWrite(out);}catch(Exception e){f.failWrite(out);throw e;}}ok=true;
+ assignOriginalIndexes(j);
+ synchronized(RouteInstaller.class){AtomicFile f=file(c,slot);FileOutputStream out=f.startWrite();try{out.write(j.toString().getBytes(StandardCharsets.UTF_8));f.finishWrite(out);}catch(Exception e){f.failWrite(out);throw e;}}ok=true;
  }catch(Exception e){error=e.toString();}
  finally{try{Intent ack=new Intent("com.routebuilder.office.ROUTE_INSTALLED");ack.setPackage("net.dinglisch.android.taskerm");ack.putExtra("success",Boolean.toString(ok));ack.putExtra("route",slot);ack.putExtra("date",date);ack.putExtra("error",error.isEmpty()?"none":error);ack.putExtra("request_id",intent.getStringExtra("request_id"));c.sendBroadcast(ack);Intent changed=new Intent("com.routebuilder.office.ROUTE_CHANGED").setPackage(c.getPackageName());changed.putExtra("route",slot);if(ok)c.sendBroadcast(changed);}finally{pending.finish();}}
  }).start();
