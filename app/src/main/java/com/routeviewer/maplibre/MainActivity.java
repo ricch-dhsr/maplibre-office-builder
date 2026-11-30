@@ -2393,7 +2393,11 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed(){if(moveOriginal!=null){finishMove(false);return;}super.onBackPressed();}
     @Override protected void onStart() { super.onStart(); mapView.onStart(); }
     private final android.content.BroadcastReceiver routeChanged=new android.content.BroadcastReceiver(){
- @Override public void onReceive(Context c,android.content.Intent i){refreshSlotLabels();if(java.util.Objects.equals(i.getStringExtra("route"),pendingSlot)&&pendingSlot!=null)showSavedRoute(pendingSlot);}
+ @Override public void onReceive(Context c,android.content.Intent i){
+     refreshSlotLabels();
+     String slot=i.getStringExtra("route");
+     if("AM".equals(slot)||"PM".equals(slot)||"EX".equals(slot))showSavedRoute(slot);
+ }
  };
  private void styleMenuButton(Button b){b.setMinHeight(dp(72));b.setTextSize(20);b.setTypeface(null,android.graphics.Typeface.BOLD);}
  @Override public boolean dispatchTouchEvent(android.view.MotionEvent e){
