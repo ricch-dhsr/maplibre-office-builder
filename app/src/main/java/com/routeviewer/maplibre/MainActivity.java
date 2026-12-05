@@ -1207,6 +1207,7 @@ public class MainActivity extends Activity {
         gpsSwitch.setOnCheckedChangeListener((button,checked)->applyTruckGpsSetting(checked));
         Button routing=new Button(this);routing.setText("Routing Settings");maintenance.addView(routing);routing.setOnClickListener(v->showRoutingSettings());
         Button display=new Button(this);display.setText("Display settings");maintenance.addView(display);display.setOnClickListener(v->showMarkerSettings());
+        Button appearance=new Button(this);appearance.setText("Map Appearance");maintenance.addView(appearance);appearance.setOnClickListener(v->showMapAppearance());
         Button settings=new Button(this); settings.setText("Settings");styleMenuButton(settings);
         settings.setOnClickListener(v -> {slots.setVisibility(android.view.View.GONE);settings.setVisibility(android.view.View.GONE);maintenance.setVisibility(android.view.View.VISIBLE);}); controls.addView(settings);
         Button back=new Button(this);back.setText("Back to routes");maintenance.addView(back,0);back.setOnClickListener(v->{maintenance.setVisibility(android.view.View.GONE);slots.setVisibility(android.view.View.VISIBLE);settings.setVisibility(android.view.View.VISIBLE);});
@@ -1328,6 +1329,7 @@ public class MainActivity extends Activity {
                 originalRoadFilters.clear();
                 originalStreetSizes.clear();
                 readyStyle = style;
+                mapWidths.clear();mapColors.clear();applyMapAppearance();
                 renderTruck();
                 updateHouseDensity();
                 showRouteButton.setEnabled(true);
@@ -1798,6 +1800,75 @@ public class MainActivity extends Activity {
 
 
     private final java.util.Map<String,Expression> originalStreetSizes=new java.util.HashMap<>();
+    private final java.util.Map<String,org.maplibre.android.style.layers.PropertyValue<Float>> mapWidths=new java.util.HashMap<>();
+    private final java.util.Map<String,org.maplibre.android.style.layers.PropertyValue<String>> mapColors=new java.util.HashMap<>();
+    private int mapTextPercent(){return getPreferences(MODE_PRIVATE).getInt("map_text_percent",100);}
+    private int roadAppearance(){return getPreferences(MODE_PRIVATE).getInt("road_appearance",0);}
+    private Expression scaledMapExpression(Expression original,double factor)throws Exception{
+        Object parsed=new org.json.JSONTokener(original.toString()).nextValue();
+        if(parsed instanceof Number)return Expression.literal(((Number)parsed).doubleValue()*factor);
+        if(parsed instanceof JSONArray){
+            JSONArray expr=(JSONArray)parsed;String op=expr.optString(0);
+            if("interpolate".equals(op)||"step".equals(op)){
+                int start="interpolate".equals(op)?4:2;
+                for(int k=start;k<expr.length();k+=2){
+                    Object value=expr.get(k);
+                    expr.put(k,value instanceof Number?((Number)value).doubleValue()*factor:new JSONArray().put("*").put(value).put(factor));
+                }
+                return Expression.Converter.convert(expr.toString());
+            }
+        }
+        return Expression.product(original,Expression.literal(factor));
+    }
+    private void applyMapAppearance(){
+        if(readyStyle==null)return;
+        float factor=mapTextPercent()/100f;int mode=roadAppearance();
+        for(Layer layer:readyStyle.getLayers())try{
+            if(layer instanceof SymbolLayer){
+                SymbolLayer label=(SymbolLayer)layer;String source=label.getSourceLayer();
+                boolean road="transportation_name".equals(source);
+                if("route-street-labels".equals(label.getId())){label.setProperties(PropertyFactory.textSize(14f*factor));continue;}
+                if(!road&&!"place".equals(source)&&!"housenumber".equals(source))continue;
+                if(!originalStreetSizes.containsKey(label.getId())){
+                    org.maplibre.android.style.layers.PropertyValue<Float> size=label.getTextSize();
+                    if(size.isExpression())originalStreetSizes.put(label.getId(),size.getExpression());
+                    else if(size.isValue())originalStreetSizes.put(label.getId(),Expression.literal(size.getValue()));
+                }
+                Expression original=originalStreetSizes.get(label.getId());
+                if(original!=null)label.setProperties(PropertyFactory.textSize(scaledMapExpression(original,factor*(road?1.1:1.0))));
+            }else if(layer instanceof LineLayer){
+                LineLayer road=(LineLayer)layer;String id=road.getId().toLowerCase(Locale.ROOT);
+                if(!"transportation".equals(road.getSourceLayer())||!id.matches(".*(minor|residential|service|tertiary|secondary|unclassified).*"))continue;
+                if(!mapWidths.containsKey(id)){mapWidths.put(id,road.getLineWidth());mapColors.put(id,road.getLineColor());}
+                org.maplibre.android.style.layers.PropertyValue<Float> width=mapWidths.get(id);
+                float scale=mode==0?1f:mode==1?1.4f:1.75f;
+                if(width.isExpression())road.setProperties(PropertyFactory.lineWidth(mode==0?width.getExpression():scaledMapExpression(width.getExpression(),scale)));
+                else if(width.isValue())road.setProperties(PropertyFactory.lineWidth(width.getValue()*scale));
+                org.maplibre.android.style.layers.PropertyValue<String> color=mapColors.get(id);
+                if(mode==0){if(color.isExpression())road.setProperties(PropertyFactory.lineColor(color.getExpression()));else if(color.isValue())road.setProperties(PropertyFactory.lineColor(color.getValue()));}
+                else if(id.contains("casing")||id.contains("outline"))road.setProperties(PropertyFactory.lineColor(mode==1?"#A0A0A0":"#747A80"));
+            }
+        }catch(Exception e){logDebug("Map appearance "+layer.getId()+" "+e);}
+    }
+    private void showMapAppearance(){
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(8));
+        TextView roads=new TextView(this);roads.setText("Road visibility");panel.addView(roads);
+        Spinner choices=new Spinner(this);choices.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Standard","Enhanced","High contrast"}));choices.setSelection(roadAppearance());panel.addView(choices);
+        TextView label=new TextView(this);label.setText("Map text size: "+mapTextPercent()+"%");panel.addView(label);
+        android.widget.SeekBar slider=new android.widget.SeekBar(this);slider.setMax(12);slider.setProgress((mapTextPercent()-80)/10);panel.addView(slider);
+        choices.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(android.widget.AdapterView<?> parent,android.view.View view,int pos,long id){getPreferences(MODE_PRIVATE).edit().putInt("road_appearance",pos).apply();applyMapAppearance();}
+            public void onNothingSelected(android.widget.AdapterView<?> parent){}
+        });
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(android.widget.SeekBar bar,int progress,boolean user){int percent=80+progress*10;label.setText("Map text size: "+percent+"%");getPreferences(MODE_PRIVATE).edit().putInt("map_text_percent",percent).apply();applyMapAppearance();}
+            public void onStartTrackingTouch(android.widget.SeekBar bar){}
+            public void onStopTrackingTouch(android.widget.SeekBar bar){}
+        });
+        Button reset=new Button(this);reset.setText("Restore defaults");panel.addView(reset);reset.setOnClickListener(v->{choices.setSelection(0);slider.setProgress(2);});
+        new android.app.AlertDialog.Builder(this).setTitle("Map Appearance").setView(panel).setPositiveButton("Done",null).show();
+    }
+
     private void addStyledRouteLine(Style style,String id,List<Feature> routeLines) {
         // Use one native street label layer set for all roads.
         String anchor=null;
@@ -1807,32 +1878,6 @@ public class MainActivity extends Activity {
             SymbolLayer label=(SymbolLayer)candidate;
             if(!"transportation_name".equals(label.getSourceLayer()))continue;
             if(anchor==null)anchor=label.getId();
-            // Scale the original size, preserving zoom-dependent expressions.
-            // Cache the original property so repeated route selections do not compound the increase.
-            if(!originalStreetSizes.containsKey(label.getId())){
-                org.maplibre.android.style.layers.PropertyValue<Float> size=label.getTextSize();
-                if(size.isExpression()) originalStreetSizes.put(label.getId(),size.getExpression());
-                else if(size.isValue()) originalStreetSizes.put(label.getId(),Expression.literal(size.getValue()));
-            }
-            Expression originalSize=originalStreetSizes.get(label.getId());
-            if(originalSize!=null){
-                // A top-level zoom interpolation must remain top-level in MapLibre.
-                try {
-                    Object parsed=new org.json.JSONTokener(originalSize.toString()).nextValue();
-                    if(parsed instanceof Number){label.setProperties(PropertyFactory.textSize(((Number)parsed).floatValue()*1.1f));}
-                    JSONArray expr=parsed instanceof JSONArray?(JSONArray)parsed:new JSONArray();
-                    String op=expr.optString(0);
-                    if("interpolate".equals(op)||"step".equals(op)){
-                        int start="interpolate".equals(op)?4:2;
-                        for(int k=start;k<expr.length();k+=2){
-                            Object value=expr.get(k);
-                            if(value instanceof Number)expr.put(k,((Number)value).doubleValue()*1.1);
-                            else expr.put(k,new JSONArray().put("*").put(value).put(1.1));
-                        }
-                        label.setProperties(PropertyFactory.textSize(Expression.Converter.convert(expr.toString())));
-                    }else if(!(parsed instanceof Number)) label.setProperties(PropertyFactory.textSize(Expression.product(originalSize,Expression.literal(1.1))));
-                }catch(Exception e){logDebug("Street size unchanged "+label.getId()+" "+e);}
-            }
             label.setProperties(PropertyFactory.textColor("#000000"),
                 PropertyFactory.textHaloColor(android.graphics.Color.TRANSPARENT),
                 PropertyFactory.textHaloWidth(0.0f),
@@ -1921,7 +1966,7 @@ public class MainActivity extends Activity {
                 source=new GeoJsonSource("route-street-source",FeatureCollection.fromFeatures(labels));style.addSource(source);
                 SymbolLayer layer=new SymbolLayer("route-street-labels","route-street-source");
                 layer.withProperties(PropertyFactory.symbolPlacement("line"),PropertyFactory.textField(Expression.get("name")),
-                    PropertyFactory.textFont(new String[]{"Noto Sans Regular"}),PropertyFactory.textSize(14f),
+                    PropertyFactory.textFont(new String[]{"Noto Sans Regular"}),PropertyFactory.textSize(14f*mapTextPercent()/100f),
                     PropertyFactory.textColor("#FFFFFF"),PropertyFactory.textHaloColor("#30376A"),
                     PropertyFactory.textHaloWidth(0.7f),PropertyFactory.textHaloBlur(0.25f),PropertyFactory.textLetterSpacing(0.08f),
                     PropertyFactory.textAllowOverlap(false),PropertyFactory.textIgnorePlacement(false),
