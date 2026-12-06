@@ -2219,30 +2219,15 @@ public class MainActivity extends Activity {
         return new JSONObject().put("unrouted",true).put("points",pts).put("summary",new JSONObject().put("lengthInMeters",0));
     }
     private void insertDelivery(String slot,JSONObject original,LatLng point,String address,int index)throws Exception{
-        android.util.AtomicFile file=RouteInstaller.file(this,slot);
-        JSONObject route=RouteInstaller.validate(new String(file.readFully(),StandardCharsets.UTF_8));
-        if(!route.toString().equals(original.toString()))throw new Exception("Route changed; select location again");
+        JSONObject route=currentForEdit(original);
+        if(!slot.equals(route.getString("route")))throw new Exception("Route changed; select location again");
+        JSONArray old=route.getJSONArray("stops"),stops=new JSONArray();
+        if(index<0||index>old.length())throw new Exception("Invalid delivery position");
         rememberEdit(route);
-        JSONArray old=route.getJSONArray("stops"),stops=new JSONArray(),legs=new JSONArray();
-        JSONArray preserved=originalLegs(route);
-        for(int i=0;i<preserved.length();i++)if(preserved.getJSONObject(i).optBoolean("unrouted"))throw new Exception("Reinstall original office route before adding stops");
-        route.put("original_legs",preserved);
         JSONObject added=new JSONObject().put("address",address).put("lat",point.getLatitude()).put("lon",point.getLongitude()).put("added",true);
         for(int i=0;i<=old.length();i++){if(i==index)stops.put(added);if(i<old.length())stops.put(old.getJSONObject(i));}
-        JSONObject shop=route.optJSONObject("shop");List<JSONObject> nodes=new ArrayList<>();if(shop!=null)nodes.add(shop);
-        for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
-        for(int i=0;i<nodes.size()-1;i++)legs.put(draftLeg(nodes.get(i),nodes.get(i+1)));
-        route.put("stops",stops).put("legs",legs);
-        String raw=route.toString();RouteInstaller.validate(raw);
-        java.io.FileOutputStream out=file.startWrite();
-        try{out.write(raw.getBytes(StandardCharsets.UTF_8));file.finishWrite(out);}catch(Exception e){file.failWrite(out);throw e;}
-        int next=nextStop+(index<nextStop?1:0);
-        String key=slot+"_"+route.optString("date","")+"_"+Integer.toHexString(stops.toString().hashCode());
-        prefs().edit().putInt("next_"+key,next).putInt("scroll_"+key,deliveryScroll.getScrollY()).apply();
-        org.maplibre.android.camera.CameraPosition camera=readyMap.getCameraPosition();boolean rotate=rotationUnlocked;
-        showSavedRoute(slot);rotationUnlocked=rotate;readyMap.getUiSettings().setRotateGesturesEnabled(rotate);
-        readyMap.moveCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(camera));updateCompass();saveView();
-        Toast.makeText(this,"Delivery added — original route preserved",Toast.LENGTH_SHORT).show();
+        saveEdited(route,stops,nextStop+(index<nextStop?1:0));
+        Toast.makeText(this,"Delivery added",Toast.LENGTH_SHORT).show();
     }
     private void installRoute(String raw) throws Exception {
         JSONObject route=RouteInstaller.validate(raw);
