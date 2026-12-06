@@ -577,19 +577,22 @@ public class MainActivity extends Activity {
             final java.io.File destination=new java.io.File(new java.io.File(Environment.getExternalStorageDirectory(),"OO Map App"),name.endsWith(".json")?name:name+".json");
             JSONArray old=route.getJSONArray("stops");
             int count=route.optInt("original_stop_count",-1);
-            if(count<1||count!=old.length())throw new Exception("Original ticket count unavailable or changed; load original route again");
+            if(count<1||count>old.length())throw new Exception("Original ticket count unavailable or changed; load original route again");
             boolean[] seen=new boolean[count+1];
             StringBuilder order=new StringBuilder(),addresses=new StringBuilder();
+            int ticketCount=0;
             for(int i=0;i<old.length();i++){
                 JSONObject stop=old.getJSONObject(i);
+                if(stop.optBoolean("added"))continue;
                 int index=stop.optInt("original_index",-1);
-                if(stop.optBoolean("added")||index<1||index>count||seen[index])throw new Exception("Invalid original ticket indexes; load original route again");
+                if(index<1||index>count||seen[index])throw new Exception("Invalid original ticket indexes; load original route again");
                 seen[index]=true;
                 String address=stop.getString("address");
                 if(address.trim().isEmpty()||address.contains("\n")||address.contains("\r"))throw new Exception("Invalid address at stop "+(i+1));
-                if(i>0){order.append(',');addresses.append('\n');}
-                order.append(index);addresses.append(address);
+                if(ticketCount>0){order.append(',');addresses.append('\n');}
+                order.append(index);addresses.append(address);ticketCount++;
             }
+            if(ticketCount!=count)throw new Exception("Original ticket count changed; load original route again");
             final String newOrder=order.toString(),addressList=addresses.toString();
             if(addressList.getBytes(StandardCharsets.UTF_8).length>128*1024)throw new Exception("Address list too large");
             final boolean recalculate=!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
@@ -2113,11 +2116,68 @@ public class MainActivity extends Activity {
         clearDraftMarker();draftPoint=null;draftOriginal=null;
         if(draftResume!=null){rootFrame.removeView(draftResume);draftResume=null;}
     }
+    private String nearbyStreet(List<Feature> roads, Point point, double limit){
+        org.locationtech.jts.geom.GeometryFactory gf=new org.locationtech.jts.geom.GeometryFactory();
+        org.locationtech.jts.geom.Point target=gf.createPoint(new org.locationtech.jts.geom.Coordinate(point.longitude()*LABEL_SX,point.latitude()*LABEL_SY));
+        java.util.Map<String,Double> distances=new java.util.HashMap<>();
+        for(Feature road:roads)try{
+            if(!road.hasProperty("name"))continue;
+            String name=road.getStringProperty("name");if(name==null||name.trim().isEmpty())continue;
+            List<List<Point>> segments=new ArrayList<>();
+            if(road.geometry() instanceof LineString)segments.add(((LineString)road.geometry()).coordinates());
+            else if(road.geometry() instanceof org.maplibre.geojson.MultiLineString)segments.addAll(((org.maplibre.geojson.MultiLineString)road.geometry()).coordinates());
+            for(List<Point> pts:segments)if(pts.size()>1){
+                double d=labelLine(gf,pts).distance(target);
+                if(d<=limit&&(!distances.containsKey(name)||d<distances.get(name)))distances.put(name,d);
+            }
+        }catch(Exception ignored){}
+        String best="";double first=Double.POSITIVE_INFINITY,second=first;
+        for(java.util.Map.Entry<String,Double> e:distances.entrySet()){
+            double d=e.getValue();logDebug("ADD ADDRESS road "+e.getKey()+" "+Math.round(d)+"m");
+            if(d<first){second=first;first=d;best=e.getKey();}else if(d<second)second=d;
+        }
+        return second-first<12?"":best;
+    }
+    private String suggestDraftAddress(LatLng location){
+        long start=android.os.SystemClock.elapsedRealtime();String result="Added";
+        try{
+            Point point=Point.fromLngLat(location.getLongitude(),location.getLatitude());
+            logDebug("ADD ADDRESS selected "+location.getLatitude()+","+location.getLongitude());
+            if(!(readyStyle.getSource("openmaptiles") instanceof VectorSource))return result;
+            VectorSource source=(VectorSource)readyStyle.getSource("openmaptiles");
+            List<Feature> roads=source.querySourceFeatures(new String[]{"transportation_name"},null);
+            String street=nearbyStreet(roads,point,75);
+            if(!street.isEmpty())result=street;
+            List<Feature> houses=source.querySourceFeatures(new String[]{"housenumber"},null);
+            java.util.Map<String,Double> candidates=new java.util.HashMap<>();
+            for(Feature house:houses)try{
+                if(!(house.geometry() instanceof Point)||!house.hasProperty("housenumber"))continue;
+                Point hp=(Point)house.geometry();
+                double d=Math.hypot((hp.longitude()-point.longitude())*LABEL_SX,(hp.latitude()-point.latitude())*LABEL_SY);
+                if(d>60)continue;
+                String number=house.getStringProperty("housenumber");if(number==null||number.trim().isEmpty())continue;
+                String name="";
+                for(String key:new String[]{"addr:street","street"})if(house.hasProperty(key)){name=house.getStringProperty(key);if(name!=null&&!name.trim().isEmpty())break;}
+                if(name==null||name.trim().isEmpty())name=nearbyStreet(roads,hp,75);
+                logDebug("ADD ADDRESS house "+number+" "+name+" "+Math.round(d)+"m");
+                if(name.isEmpty()||(!street.isEmpty()&&!street.equalsIgnoreCase(name)))continue;
+                String full=number+" "+name;
+                if(!candidates.containsKey(full)||d<candidates.get(full))candidates.put(full,d);
+            }catch(Exception ignored){}
+            String best="";double first=Double.POSITIVE_INFINITY,second=first;
+            for(java.util.Map.Entry<String,Double> e:candidates.entrySet()){
+                double d=e.getValue();if(d<first){second=first;first=d;best=e.getKey();}else if(d<second)second=d;
+            }
+            if(first<=40&&second-first>=15)result=best;
+        }catch(Exception e){logDebug("ADD ADDRESS lookup error "+e);}
+        finally{logDebug("ADD ADDRESS result "+result+" elapsed="+(android.os.SystemClock.elapsedRealtime()-start)+"ms");}
+        return result;
+    }
     private void beginAddDelivery(LatLng point){
         if(deliveryRoute==null||readyStyle==null||pendingSlot==null)return;
         if(deliveryRoute.optJSONArray("stops").length()>=150)return;
         try{
-            if(draftOriginal!=deliveryRoute){cancelDraft();draftOriginal=deliveryRoute;draftSlot=pendingSlot;draftAddress="";}
+            if(draftOriginal!=deliveryRoute){cancelDraft();draftOriginal=deliveryRoute;draftSlot=pendingSlot;draftAddress=suggestDraftAddress(point);}
             draftPoint=point;draftIndex=suggestedIndex(draftOriginal,point);
             clearDraftMarker();
             readyStyle.addSource(new GeoJsonSource("draft-delivery-source",Feature.fromGeometry(Point.fromLngLat(point.getLongitude(),point.getLatitude()))));
@@ -2137,6 +2197,8 @@ public class MainActivity extends Activity {
         Spinner position=new Spinner(this);List<String> choices=new ArrayList<>();choices.add("0 — Before first delivery");
         for(int i=0;i<stops.length();i++)choices.add((i+1)+" — "+stops.optJSONObject(i).optString("address"));
         position.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,choices));position.setSelection(draftIndex);form.addView(position);
+        Button noAddress=new Button(this);noAddress.setText("Do Not Use Address");form.addView(noAddress);
+        noAddress.setOnClickListener(v->saveDraft("Added",position.getSelectedItemPosition()));
         draftDialog=new android.app.AlertDialog.Builder(this).setTitle("Add delivery to "+draftSlot).setView(form).setNegativeButton("Cancel",(d,w)->cancelDraft()).setNeutralButton("Minimize",(d,w)->{
             draftAddress=address.getText().toString();draftIndex=position.getSelectedItemPosition();
             draftResume=new Button(this);draftResume.setText("New delivery • reopen");draftResume.setTextColor(0xFFE88A19);
@@ -2145,9 +2207,12 @@ public class MainActivity extends Activity {
         draftDialog.setOnCancelListener(d->cancelDraft());draftDialog.show();
         draftDialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String name=address.getText().toString().trim();if(name.isEmpty()){address.setError("Enter delivery address");return;}
-            try{insertDelivery(draftSlot,draftOriginal,draftPoint,name,position.getSelectedItemPosition());draftDialog.dismiss();cancelDraft();}
-            catch(Exception e){Toast.makeText(this,"Cannot add delivery: "+e.getMessage(),Toast.LENGTH_LONG).show();}
+            saveDraft(name,position.getSelectedItemPosition());
         });
+    }
+    private void saveDraft(String name,int index){
+        try{insertDelivery(draftSlot,draftOriginal,draftPoint,name,index);draftDialog.dismiss();cancelDraft();}
+        catch(Exception e){Toast.makeText(this,"Cannot add delivery: "+e.getMessage(),Toast.LENGTH_LONG).show();}
     }
     private JSONObject draftLeg(JSONObject a,JSONObject b)throws Exception{
         JSONArray pts=new JSONArray();for(JSONObject s:new JSONObject[]{a,b})pts.put(new JSONObject().put("latitude",s.getDouble("lat")).put("longitude",s.getDouble("lon")));
