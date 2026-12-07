@@ -721,6 +721,7 @@ public class MainActivity extends Activity {
                 order.append(index);addresses.append(address);ticketCount++;
             }
             if(ticketCount!=count)throw new Exception("Original ticket count changed; load original route again");
+            final int addedCount=old.length()-ticketCount;
             final String newOrder=order.toString(),addressList=addresses.toString();
             if(addressList.getBytes(StandardCharsets.UTF_8).length>128*1024)throw new Exception("Address list too large");
             final boolean recalculate=!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
@@ -761,7 +762,7 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
-                            notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList);
+                            notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList,addedCount);
                             status.setText("Route saved • "+destination.getName());
                             Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
                         }catch(Exception e){officeFinishError(expected,destination,e);}
@@ -773,14 +774,15 @@ public class MainActivity extends Activity {
     private void officeFinishError(JSONObject route,java.io.File file,Exception e){
         String error=e.getMessage()==null?"Export failed":e.getMessage();
         status.setText("Finish failed • "+error);
-        notifyOfficeFinished(route,file,false,error,"","");
+        notifyOfficeFinished(route,file,false,error,"","",0);
         Toast.makeText(this,error,Toast.LENGTH_LONG).show();
     }
-    private void notifyOfficeFinished(JSONObject route,java.io.File file,boolean success,String error,String newOrder,String addressList){
+    private void notifyOfficeFinished(JSONObject route,java.io.File file,boolean success,String error,String newOrder,String addressList,int addedCount){
         android.content.Intent intent=new android.content.Intent("com.routebuilder.office.ROUTE_FINISHED").setPackage("net.dinglisch.android.taskerm");
         intent.putExtra("success",Boolean.toString(success));intent.putExtra("error",error);
         intent.putExtra("route_file",file==null?"":file.getAbsolutePath());
         intent.putExtra("new_order",newOrder);intent.putExtra("address_list",addressList);
+        if(success&&addedCount>0)intent.putExtra("added",Integer.toString(addedCount));
         for(String key:new String[]{"list_name","route","date","provider"})intent.putExtra(key,route.optString(key,""));
         sendBroadcast(intent);
     }
