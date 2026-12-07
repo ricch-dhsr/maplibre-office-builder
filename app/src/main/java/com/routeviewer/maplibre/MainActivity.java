@@ -116,6 +116,7 @@ public class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
+        if(request==ACCESS_BACKUP_PERMISSION){if(accessStorageGranted()){initializeAccessBackup();if(deliveryRoute!=null)showSavedRoute(deliveryRoute.optString("route"));}else Toast.makeText(this,"Road access backup requires storage permission",Toast.LENGTH_LONG).show();}
         if(request==GPS_PERMISSION)startTruckGps(false);
         if(request==EXPORT_PERMISSION){if(results.length>0&&results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)finishOfficeRoute();else if(deliveryRoute!=null)officeFinishError(deliveryRoute,null,new Exception("Storage permission denied"));}
     }
@@ -456,6 +457,68 @@ public class MainActivity extends Activity {
         if(prefs().getBoolean("routing_auto",true)&&(restored==null||!completeGeometry(restored)))requestRouting();
     }
     private android.content.SharedPreferences roadAccessDb(){return getSharedPreferences("known_good_road_access",MODE_PRIVATE);}
+    private static final int ACCESS_BACKUP_PERMISSION=7822;
+    private boolean accessBackupReady=false;
+    private boolean accessBackupAsked=false;
+    private android.util.AtomicFile roadAccessBackup(){
+        return new android.util.AtomicFile(new java.io.File(new java.io.File(Environment.getExternalStorageDirectory(),"OO Map App"),"known_good_road_access.json"));
+    }
+    private boolean accessStorageGranted(){return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)==android.content.pm.PackageManager.PERMISSION_GRANTED;}
+    private void initializeAccessBackup(){
+        if(accessBackupReady)return;
+        if(!accessStorageGranted()){
+            if(!accessBackupAsked){accessBackupAsked=true;requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},ACCESS_BACKUP_PERMISSION);}
+            return;
+        }
+        try{
+            android.content.SharedPreferences db=roadAccessDb();
+            if(!db.getBoolean("_initialized",false)){
+                android.content.SharedPreferences.Editor edit=db.edit();
+                if(db.getAll().isEmpty()){
+                    byte[] bytes=null;
+                    try{bytes=roadAccessBackup().readFully();}catch(java.io.FileNotFoundException e){
+                        java.io.File base=roadAccessBackup().getBaseFile();
+                        if(base.exists()||new java.io.File(base.getPath()+".bak").exists())throw e;
+                    }
+                    if(bytes!=null){
+                        JSONObject root=new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+                        if(root.getInt("version")!=1)throw new Exception("Unsupported road access backup version");
+                        JSONObject entries=root.getJSONObject("entries");
+                        java.util.Iterator<String> keys=entries.keys();
+                        while(keys.hasNext()){
+                            String key=keys.next();String[] pair=key.split(",",-1);
+                            if(pair.length!=2||!validRoadAccess(Double.parseDouble(pair[0]),Double.parseDouble(pair[1])))throw new Exception("Invalid delivery key");
+                            JSONObject entry=entries.getJSONObject(key);
+                            if(!validRoadAccess(entry.getDouble("lat"),entry.getDouble("lon")))throw new Exception("Invalid access point");
+                            edit.putString(key,entry.toString());
+                        }
+                        if(!edit.putBoolean("_initialized",true).commit())throw new Exception("Restore write failed");
+                        Toast.makeText(this,"Restored "+entries.length()+" saved road access points",Toast.LENGTH_LONG).show();
+                    }
+                }
+                if(!db.getBoolean("_initialized",false)&&!edit.putBoolean("_initialized",true).commit())throw new Exception("Database initialization failed");
+            }
+            accessBackupReady=true;
+            backupRoadAccess();
+        }catch(Exception e){logDebug("ROAD ACCESS RESTORE FAILED "+e);Toast.makeText(this,"Road access backup could not be restored; existing backup preserved",Toast.LENGTH_LONG).show();}
+    }
+    private void backupRoadAccess(){
+        if(!accessBackupReady||!accessStorageGranted()){
+            Toast.makeText(this,"Road access backup unavailable; saved internally",Toast.LENGTH_LONG).show();return;
+        }
+        android.util.AtomicFile file=roadAccessBackup();java.io.FileOutputStream out=null;
+        try{
+            JSONObject entries=new JSONObject();
+            for(java.util.Map.Entry<String,?> e:roadAccessDb().getAll().entrySet()){
+                if(e.getValue() instanceof String)entries.put(e.getKey(),new JSONObject((String)e.getValue()));
+            }
+            JSONObject root=new JSONObject().put("version",1).put("entries",entries);
+            java.io.File parent=file.getBaseFile().getParentFile();
+            if(!parent.isDirectory()&&!parent.mkdirs())throw new Exception("Cannot create backup directory");
+            out=file.startWrite();out.write(root.toString(2).getBytes(StandardCharsets.UTF_8));file.finishWrite(out);out=null;
+            logDebug("ROAD ACCESS BACKUP "+entries.length());
+        }catch(Exception e){if(out!=null)file.failWrite(out);logDebug("ROAD ACCESS BACKUP FAILED "+e);Toast.makeText(this,"Road access backup failed; saved internally",Toast.LENGTH_LONG).show();}
+    }
     private String roadAccessKey(JSONObject stop)throws Exception{
         return String.format(Locale.US,"%.5f,%.5f",stop.getDouble("lat"),stop.getDouble("lon"));
     }
@@ -495,11 +558,13 @@ public class MainActivity extends Activity {
                 if(!validRoadAccess(point.getLatitude(),point.getLongitude()))throw new Exception("Invalid road access coordinates");
                 s.put("access_lat",point.getLatitude()).put("access_lon",point.getLongitude());
                 JSONObject entry=new JSONObject().put("lat",point.getLatitude()).put("lon",point.getLongitude()).put("address",s.optString("address")).put("updated",System.currentTimeMillis());
-                if(!roadAccessDb().edit().putString(roadAccessKey(s),entry.toString()).commit())throw new Exception("Could not save known road access");
+                if(!roadAccessDb().edit().putString(roadAccessKey(s),entry.toString()).putBoolean("_initialized",true).commit())throw new Exception("Could not save known road access");
+                backupRoadAccess();
             }
             if(action.equals("turn"))s.put("turn_at_delivery",!s.optBoolean("turn_at_delivery"));
             if(action.equals("reset_routing")){
-                if(!roadAccessDb().edit().remove(roadAccessKey(s)).commit())throw new Exception("Could not remove known road access");
+                if(!roadAccessDb().edit().remove(roadAccessKey(s)).putBoolean("_initialized",true).commit())throw new Exception("Could not remove known road access");
+                backupRoadAccess();
                 s.remove("access_lat");s.remove("access_lon");s.remove("turn_at_delivery");
             }
             if(action.equals("access")||action.equals("turn")||action.equals("reset_routing")){
@@ -2702,7 +2767,7 @@ public class MainActivity extends Activity {
      for(String s:routeSlots){Button b=slotButtons.get(s);if(b!=null){b.setText(RouteInstaller.label(this,s));if("EX".equals(s))b.setVisibility(hasRoute(s)?android.view.View.VISIBLE:android.view.View.GONE);}}
      if(deleteExButton!=null)deleteExButton.setVisibility(hasRoute("EX")?android.view.View.VISIBLE:android.view.View.GONE);
  }
-    @Override protected void onResume() { super.onResume(); hideFloating(); mapView.onResume(); refreshSlotLabels(); gpsForeground=true;if(truckGpsEnabled()){startTruckGps(!prefs().getBoolean("gps_asked",false));prefs().edit().putBoolean("gps_asked",true).apply();gpsHandler.removeCallbacks(gpsExpiry);gpsHandler.post(gpsExpiry);}else renderTruck(); }
+    @Override protected void onResume() { super.onResume(); initializeAccessBackup(); hideFloating(); mapView.onResume(); refreshSlotLabels(); gpsForeground=true;if(truckGpsEnabled()){startTruckGps(!prefs().getBoolean("gps_asked",false));prefs().edit().putBoolean("gps_asked",true).apply();gpsHandler.removeCallbacks(gpsExpiry);gpsHandler.post(gpsExpiry);}else renderTruck(); }
     @Override protected void onPause() { stopTruckGps();saveView();if(deliveryRoute!=null&&!panelCollapsed)prefs().edit().putInt("scroll_"+deliveryKey,deliveryScroll.getScrollY()).apply(); mapView.onPause(); super.onPause(); }
     @Override protected void onStop() { mapView.onStop(); super.onStop(); }
     @Override protected void onDestroy() { routingDestroyed=true;cancelRouting();stopTruckGps();clearMove(); hideFloating(); navHandler.removeCallbacksAndMessages(null); retryHandler.removeCallbacksAndMessages(null); if(downloading && offlineRegion!=null){activeRegionIndex=-1;offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE);} unregisterReceiver(routeChanged); mapView.onDestroy(); super.onDestroy(); }
