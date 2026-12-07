@@ -455,6 +455,33 @@ public class MainActivity extends Activity {
         readyMap.moveCamera(org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(camera));updateCompass();saveView();
         if(prefs().getBoolean("routing_auto",true)&&(restored==null||!completeGeometry(restored)))requestRouting();
     }
+    private android.content.SharedPreferences roadAccessDb(){return getSharedPreferences("known_good_road_access",MODE_PRIVATE);}
+    private String roadAccessKey(JSONObject stop)throws Exception{
+        return String.format(Locale.US,"%.5f,%.5f",stop.getDouble("lat"),stop.getDouble("lon"));
+    }
+    private boolean validRoadAccess(double lat,double lon){return Double.isFinite(lat)&&Double.isFinite(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180;}
+    private int applyKnownRoadAccess(JSONObject route)throws Exception{
+        JSONArray stops=route.getJSONArray("stops");int count=0;boolean[] affected=new boolean[route.getJSONArray("legs").length()];
+        int offset=route.optJSONObject("shop")==null?0:1;
+        for(int i=0;i<stops.length();i++){
+            JSONObject stop=stops.getJSONObject(i);
+            if(stop.has("access_lat")&&stop.has("access_lon"))continue;
+            String raw=roadAccessDb().getString(roadAccessKey(stop),null);if(raw==null)continue;
+            JSONObject entry;try{entry=new JSONObject(raw);}catch(Exception e){continue;}
+            double lat=entry.optDouble("lat"),lon=entry.optDouble("lon");if(!validRoadAccess(lat,lon))continue;
+            stop.put("access_lat",lat).put("access_lon",lon);count++;
+            int node=i+offset;if(node>0)affected[node-1]=true;if(node<affected.length)affected[node]=true;
+            logDebug("KNOWN ROAD ACCESS "+stop.optString("address")+" "+lat+","+lon);
+        }
+        if(count>0){
+            JSONArray legs=route.getJSONArray("legs"),kept=new JSONArray(),old=shapes(route);
+            List<JSONObject> nodes=shapeNodes(route,stops);
+            for(int i=0;i<affected.length;i++)if(affected[i])legs.put(i,draftLeg(nodes.get(i),nodes.get(i+1)));
+            for(int i=0;i<old.length();i++){JSONObject shape=old.getJSONObject(i);int leg=shape.optInt("leg",-1);if(leg<0||leg>=affected.length||!affected[leg])kept.put(shape);}
+            route.put("shaping_points",kept);updateRouteSummary(route);
+        }
+        return count;
+    }
     private void modifyStop(JSONObject expected,int index,String action,String address,LatLng point,int target){
         try{
             JSONObject route=currentForEdit(expected);rememberEdit(route);
@@ -464,9 +491,17 @@ public class MainActivity extends Activity {
             if(action.equals("restore"))s.remove("deleted");
             if(action.equals("address"))s.put("address",address).put("edited",true);
             if(action.equals("location"))s.put("lat",point.getLatitude()).put("lon",point.getLongitude()).put("edited",true).put("relocated",true);
-            if(action.equals("access"))s.put("access_lat",point.getLatitude()).put("access_lon",point.getLongitude());
+            if(action.equals("access")){
+                if(!validRoadAccess(point.getLatitude(),point.getLongitude()))throw new Exception("Invalid road access coordinates");
+                s.put("access_lat",point.getLatitude()).put("access_lon",point.getLongitude());
+                JSONObject entry=new JSONObject().put("lat",point.getLatitude()).put("lon",point.getLongitude()).put("address",s.optString("address")).put("updated",System.currentTimeMillis());
+                if(!roadAccessDb().edit().putString(roadAccessKey(s),entry.toString()).commit())throw new Exception("Could not save known road access");
+            }
             if(action.equals("turn"))s.put("turn_at_delivery",!s.optBoolean("turn_at_delivery"));
-            if(action.equals("reset_routing")){s.remove("access_lat");s.remove("access_lon");s.remove("turn_at_delivery");}
+            if(action.equals("reset_routing")){
+                if(!roadAccessDb().edit().remove(roadAccessKey(s)).commit())throw new Exception("Could not remove known road access");
+                s.remove("access_lat");s.remove("access_lon");s.remove("turn_at_delivery");
+            }
             if(action.equals("access")||action.equals("turn")||action.equals("reset_routing")){
                 JSONArray kept=new JSONArray(),oldShapes=shapes(route);int node=index+(route.optJSONObject("shop")==null?0:1);
                 for(int k=0;k<oldShapes.length();k++){JSONObject shape=oldShapes.getJSONObject(k);int leg=shape.optInt("leg",-1);if(leg!=node-1&&leg!=node)kept.put(shape);}
@@ -2290,6 +2325,8 @@ public class MainActivity extends Activity {
             pendingSlot=slot;
             demoRouteShown=false;
             if(readyStyle==null || readyMap==null) return;
+            int knownAccess=applyKnownRoadAccess(route);
+            if(knownAccess>0){RouteInstaller.validate(route.toString());writeOfficeRoute(route);}
             JSONArray stops=route.getJSONArray("stops"), legs=route.getJSONArray("legs");
             List<Feature> markers=new ArrayList<>(), lines=new ArrayList<>(), unrouted=new ArrayList<>();
             LatLngBounds.Builder bounds=new LatLngBounds.Builder();
@@ -2369,6 +2406,10 @@ public class MainActivity extends Activity {
             mileage.setText((unrouted.isEmpty()?String.format(Locale.US,"%.1f mi",meters/1609.344):"Partial: "+String.format(Locale.US,"%.1f mi",meters/1609.344))+"\n"+(timeKnown?(minutes/60>0?minutes/60+" hr ":"")+minutes%60+" min":"Time unavailable")+"\n"+("here".equals(route.optString("provider"))?"HERE":"TomTom"));
             populateDelivery(route,slot);
             saveView();
+            if(knownAccess>0){
+                Toast.makeText(this,"Applied "+knownAccess+" saved road access points",Toast.LENGTH_LONG).show();
+                if(prefs().getBoolean("routing_auto",true))requestRouting();
+            }
             logDebug("ROUTE "+slot+" stops="+stops.length()+" markers="+markers.size()+" points="+points);
             hideControls();
             mapView.postDelayed(() -> snapshotDebug("route + 5 seconds"),5000);
