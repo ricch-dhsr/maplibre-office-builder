@@ -2244,13 +2244,37 @@ public class MainActivity extends Activity {
         JSONArray legs=route.optJSONArray("original_legs");return legs==null?route.getJSONArray("legs"):legs;
     }
     private int suggestedIndex(JSONObject route,LatLng point)throws Exception{
-        double[] hit=nearestLeg(originalLegs(route),point.getLatitude(),point.getLongitude());
-        JSONArray stops=route.getJSONArray("stops");
-        int after=(int)hit[0]+(route.optJSONObject("shop")==null?1:0);
-        if(hit[0]<0)return 0;
-        int n=0,i=0;
-        while(i<stops.length()&&n<after){if(!stops.getJSONObject(i).optBoolean("added"))n++;i++;}
-        return i;
+        JSONArray stops=route.getJSONArray("stops"),legs=route.getJSONArray("legs");
+        JSONObject shop=route.optJSONObject("shop");
+        boolean aligned=legs.length()==stops.length()+(shop==null?-1:1);
+        double best=Double.POSITIVE_INFINITY;int chosen=0;
+        logDebug("INSERTION target="+point.getLatitude()+","+point.getLongitude()+" stops="+stops.length());
+        for(int i=0;i<=stops.length();i++){
+            JSONObject a=i==0?shop:stops.getJSONObject(i-1);
+            JSONObject b=i==stops.length()?shop:stops.getJSONObject(i);
+            if(a==null&&b==null)continue;
+            double da=locationDistance(a,point),db=locationDistance(b,point);
+            double direct=a==null||b==null?0:locationDistance(a,new LatLng(b.getDouble("lat"),b.getDouble("lon")));
+            double extra=Math.max(0,da+db-direct);
+            double near=a==null?db:b==null?da:Math.min(da,db);
+            if(a!=null&&b!=null){
+                double scale=Math.cos(Math.toRadians(point.getLatitude()));
+                double x=(a.getDouble("lon")-point.getLongitude())*scale,y=a.getDouble("lat")-point.getLatitude();
+                double dx=(b.getDouble("lon")-a.getDouble("lon"))*scale,dy=b.getDouble("lat")-a.getDouble("lat");
+                double d=dx*dx+dy*dy,t=d==0?0:Math.max(0,Math.min(1,-(x*dx+y*dy)/d));
+                near=Math.hypot(x+t*dx,y+t*dy)*111195;
+            }
+            int leg=i-(shop==null?1:0);
+            if(aligned&&leg>=0&&leg<legs.length()){
+                double[] hit=nearestLeg(new JSONArray().put(legs.getJSONObject(leg)),point.getLatitude(),point.getLongitude());
+                if(hit[0]>=0&&Double.isFinite(hit[1]))near=hit[1];
+            }
+            double score=extra+0.25*near+0.10*(da+db);
+            logDebug(String.format(java.util.Locale.US,"INSERTION after=%d extra=%.1f line=%.1f surrounding=%.1f score=%.1f",i,extra,near,da+db,score));
+            if(score<best){best=score;chosen=i;}
+        }
+        logDebug("INSERTION chosen after="+chosen+" score="+best);
+        return chosen;
     }
     private double locationDistance(JSONObject stop,LatLng point)throws Exception{
         if(stop==null)return 0;
