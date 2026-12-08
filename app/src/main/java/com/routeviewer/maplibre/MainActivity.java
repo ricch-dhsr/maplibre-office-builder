@@ -396,7 +396,7 @@ public class MainActivity extends Activity {
 
     private JSONObject relocatingRoute;
     private int relocatingIndex=-1;
-    private boolean selectingAccess=false;
+    private boolean selectingAccess=false, selectingKnownAddress=false;
     private int stopColor(JSONObject s,int normal){
         return s.optBoolean("deleted")?0xFFC52C2C:s.optBoolean("added")?0xFFE88A19:s.optBoolean("edited")?0xFF8545B5:normal;
     }
@@ -544,6 +544,76 @@ public class MainActivity extends Activity {
             route.put("shaping_points",kept);updateRouteSummary(route);
         }
         return count;
+    }
+    private java.io.File knownAddressFile(){
+        return new java.io.File(Environment.getExternalStorageDirectory(),"Oil address/Notes/known_good_addresses.txt");
+    }
+    private String knownAddressKey(String value){
+        String clean=value.trim();int bullet=clean.indexOf("•");
+        if(bullet>=0)clean=clean.substring(0,bullet).trim();
+        return clean.toLowerCase().replace(","," ").replace(";"," ").replaceAll("\\s+"," ").trim();
+    }
+    private String knownAddressCoords(double lat,double lon){
+        return (Math.round(lat*100000.0)/100000.0)+","+(Math.round(lon*100000.0)/100000.0);
+    }
+    private void confirmKnownAddress(JSONObject expected,int index,LatLng point){
+        try{
+            JSONObject stop=currentForEdit(expected).getJSONArray("stops").getJSONObject(index);
+            if(!validRoadAccess(point.getLatitude(),point.getLongitude()))throw new Exception("Invalid coordinates");
+            String address=stop.getString("address"),key=knownAddressKey(address);
+            String coords=knownAddressCoords(point.getLatitude(),point.getLongitude());
+            String[] pair=coords.split(",");
+            LatLng rounded=new LatLng(Double.parseDouble(pair[0]),Double.parseDouble(pair[1]));
+            java.io.File file=knownAddressFile();
+            if(!accessStorageGranted())throw new Exception("Storage permission required to update known addresses");
+            String previous=null;
+            if(!stop.optBoolean("added")&&!key.isEmpty()&&file.isFile()){
+                for(String line:java.nio.file.Files.readAllLines(file.toPath(),StandardCharsets.UTF_8)){
+                    String[] fields=line.split("¥",-1);
+                    if(fields.length==3&&fields[0].trim().equals(key))previous=fields[1];
+                }
+            }
+            if(previous==null){
+                new android.app.AlertDialog.Builder(this).setTitle("Current route only").setMessage(address+"\n\nNo eligible exact match in the known-good address database. Move the current marker only?\n\n"+coords).setNegativeButton("Cancel",null).setPositiveButton("Move marker",(d,w)->modifyStop(expected,index,"location",null,rounded,0)).show();return;
+            }
+            android.widget.CheckBox move=new android.widget.CheckBox(this);move.setText("Update current delivery marker");move.setChecked(true);
+            new android.app.AlertDialog.Builder(this).setTitle("Update Known Good Address").setMessage(address+"\n\nSaved: "+previous+"\nNew: "+coords+"\n\nPermanent correction for future deliveries. Route undo does not undo this database change.").setView(move).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{
+                try{
+                    if(expected!=deliveryRoute)throw new Exception("Route changed; reopen delivery options");
+                    currentForEdit(expected);
+                    updateKnownAddress(key,coords);
+                    Toast.makeText(this,"Known-good address updated",Toast.LENGTH_LONG).show();
+                    if(move.isChecked())modifyStop(expected,index,"location",null,rounded,0);
+                }catch(Exception e){editError(e);}
+            }).show();
+        }catch(Exception e){editError(e);}
+    }
+    private void updateKnownAddress(String key,String coords)throws Exception{
+        java.io.File file=knownAddressFile();
+        byte[] original=java.nio.file.Files.readAllBytes(file.toPath());
+        String raw=new String(original,StandardCharsets.UTF_8);
+        java.util.regex.Matcher lines=java.util.regex.Pattern.compile("([^\\r\\n]*)(\\r\\n|\\n|\\r|$)").matcher(raw);
+        StringBuilder updated=new StringBuilder();int count=0;
+        while(lines.find()){
+            String line=lines.group(1);String[] fields=line.split("¥",-1);
+            if(fields.length==3&&fields[0].trim().equals(key)){line=fields[0]+"¥"+coords+"¥"+fields[2];count++;}
+            updated.append(line).append(lines.group(2));
+        }
+        if(count==0)throw new Exception("Address no longer found; database unchanged");
+        java.io.File backup=new java.io.File(file.getParentFile(),file.getName()+".office-backup");
+        writeAddressAtomic(backup,original);
+        if(!java.util.Arrays.equals(original,java.nio.file.Files.readAllBytes(file.toPath())))throw new Exception("Address database changed; retry after Tasker finishes");
+        byte[] replacement=updated.toString().getBytes(StandardCharsets.UTF_8);
+        writeAddressAtomic(file,replacement);
+        if(!java.util.Arrays.equals(replacement,java.nio.file.Files.readAllBytes(file.toPath())))throw new Exception("Address update verification failed; check backup");
+        logDebug("KNOWN ADDRESS UPDATED "+key+" "+coords+" records="+count);
+    }
+    private void writeAddressAtomic(java.io.File file,byte[] bytes)throws Exception{
+        java.io.File temp=java.io.File.createTempFile("known-address-",".tmp",file.getParentFile());
+        try{
+            try(java.io.FileOutputStream out=new java.io.FileOutputStream(temp)){out.write(bytes);out.getFD().sync();}
+            android.system.Os.rename(temp.getAbsolutePath(),file.getAbsolutePath());
+        }finally{if(temp.exists())temp.delete();}
     }
     private void modifyStop(JSONObject expected,int index,String action,String address,LatLng point,int target){
         try{
@@ -955,7 +1025,7 @@ public class MainActivity extends Activity {
         if(moveOriginal!=null)return;
         JSONObject expected=deliveryRoute;if(expected==null)return;
         JSONObject s=expected.optJSONArray("stops").optJSONObject(index);if(s==null)return;
-        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options"};
+        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address"};
         new android.app.AlertDialog.Builder(this).setTitle((index+1)+" — "+s.optString("address")).setItems(options,(d,w)->{
             if(expected!=deliveryRoute)return;
             if(w==0){selectDelivery(index,false);return;}
@@ -963,7 +1033,7 @@ public class MainActivity extends Activity {
                 android.widget.EditText input=new android.widget.EditText(this);input.setText(s.optString("address"));
                 new android.app.AlertDialog.Builder(this).setTitle("Edit address").setView(input).setNegativeButton("Cancel",null).setPositiveButton("Save",(a,b)->{String name=input.getText().toString().trim();if(!name.isEmpty())modifyStop(expected,index,"address",name,null,0);}).show();
             }else if(w==2){
-                cancelDraft();selectingAccess=false;relocatingRoute=expected;relocatingIndex=index;
+                cancelDraft();selectingKnownAddress=false;selectingAccess=false;relocatingRoute=expected;relocatingIndex=index;
                 draftResume=new Button(this);draftResume.setText("Cancel marker move");FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(draftResume,lp);
                 draftResume.setOnClickListener(v->{relocatingRoute=null;relocatingIndex=-1;cancelDraft();});
                 Toast.makeText(this,"Long press the new marker location",Toast.LENGTH_LONG).show();
@@ -980,12 +1050,18 @@ public class MainActivity extends Activity {
                 String uri=w==5?"https://www.google.com/maps/@?api=1&map_action=map&center="+coord+"&zoom=19&basemap=satellite":"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint="+coord;
                 try{startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(uri)).setPackage("com.google.android.apps.maps"));}catch(Exception e){editError(e);}
             }else if(w==8){
-                cancelDraft();selectingAccess=true;relocatingRoute=expected;relocatingIndex=index;
+                cancelDraft();selectingKnownAddress=false;selectingAccess=true;relocatingRoute=expected;relocatingIndex=index;
                 draftResume=new Button(this);draftResume.setText("Cancel access selection");FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(draftResume,lp);
                 draftResume.setOnClickListener(v->{relocatingRoute=null;relocatingIndex=-1;selectingAccess=false;cancelDraft();});
                 Toast.makeText(this,"Long press the actual road access point",Toast.LENGTH_LONG).show();
             }else if(w==9)modifyStop(expected,index,"turn",null,null,0);
             else if(w==10)modifyStop(expected,index,"reset_routing",null,null,0);
+            else if(w==11){
+                cancelDraft();selectingAccess=false;selectingKnownAddress=true;relocatingRoute=expected;relocatingIndex=index;
+                draftResume=new Button(this);draftResume.setText("Cancel address correction");FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(draftResume,lp);
+                draftResume.setOnClickListener(v->{relocatingRoute=null;relocatingIndex=-1;selectingKnownAddress=false;cancelDraft();});
+                Toast.makeText(this,"Long press the correct delivery location",Toast.LENGTH_LONG).show();
+            }
             else selectDelivery(index,true);
         }).setNegativeButton("Cancel",null).show();
     }
@@ -1101,7 +1177,8 @@ public class MainActivity extends Activity {
     private boolean handleMapLongPress(LatLng point){
         if(moveOriginal!=null)return true;
         if(relocatingRoute!=null){
-            JSONObject expected=relocatingRoute;int index=relocatingIndex;boolean access=selectingAccess;selectingAccess=false;relocatingRoute=null;relocatingIndex=-1;cancelDraft();
+            JSONObject expected=relocatingRoute;int index=relocatingIndex;boolean access=selectingAccess,known=selectingKnownAddress;selectingAccess=false;selectingKnownAddress=false;relocatingRoute=null;relocatingIndex=-1;cancelDraft();
+            if(known){if(expected==deliveryRoute)confirmKnownAddress(expected,index,point);return true;}
             if(expected==deliveryRoute)new android.app.AlertDialog.Builder(this).setMessage(access?"Use selected road access point?":"Move marker to selected location?").setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->modifyStop(expected,index,access?"access":"location",null,point,0)).show();
             return true;
         }
