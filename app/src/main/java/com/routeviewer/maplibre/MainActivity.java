@@ -2244,20 +2244,13 @@ public class MainActivity extends Activity {
         JSONArray legs=route.optJSONArray("original_legs");return legs==null?route.getJSONArray("legs"):legs;
     }
     private int suggestedIndex(JSONObject route,LatLng point)throws Exception{
+        double[] hit=nearestLeg(originalLegs(route),point.getLatitude(),point.getLongitude());
         JSONArray stops=route.getJSONArray("stops");
-        double[] hit=nearestLeg(route.getJSONArray("legs"),point.getLatitude(),point.getLongitude());
-        boolean shop=route.optJSONObject("shop")!=null;
-        if(hit[0]>=0)return Math.min(stops.length(),(int)hit[0]+(shop?0:1));
-        double best=Double.POSITIVE_INFINITY;int index=0;
-        for(int i=0;i<=stops.length();i++){
-            JSONObject a=i==0?route.optJSONObject("shop"):stops.getJSONObject(i-1);
-            JSONObject b=i==stops.length()?route.optJSONObject("shop"):stops.getJSONObject(i);
-            double da=locationDistance(a,point),db=locationDistance(b,point);
-            double direct=a==null||b==null?0:locationDistance(a,new LatLng(b.getDouble("lat"),b.getDouble("lon")));
-            double cost=da+db-direct;
-            if(cost<best){best=cost;index=i;}
-        }
-        return index;
+        int after=(int)hit[0]+(route.optJSONObject("shop")==null?1:0);
+        if(hit[0]<0)return 0;
+        int n=0,i=0;
+        while(i<stops.length()&&n<after){if(!stops.getJSONObject(i).optBoolean("added"))n++;i++;}
+        return i;
     }
     private double locationDistance(JSONObject stop,LatLng point)throws Exception{
         if(stop==null)return 0;
@@ -2350,6 +2343,16 @@ public class MainActivity extends Activity {
     }
     private static final String COORD="([+-]?\\d{1,3}(?:\\.\\d+)?)";
     private static final String PAIR=COORD+"(?:\\s*,\\s*|\\s+)"+COORD;
+    private String normalizeOsmAndAddress(String address){
+        // OsmAnd may place the house number after the street name.
+        java.util.regex.Matcher m=java.util.regex.Pattern.compile("^(.+?)\\s+(\\d+[A-Za-z]?(?:[-/]\\d+[A-Za-z]?)?)(\\s*,.*)?$").matcher(address);
+        if(!m.matches())return address;
+        String street=m.group(1).trim();
+        if(street.matches("^\\d.*"))return address;
+        street=street.replaceFirst("\\s*\\([^()]+\\)\\s*$","").trim();
+        if(street.isEmpty())return address;
+        return m.group(2)+" "+street+(m.group(3)==null?"":m.group(3));
+    }
     private void parseSharedLocation(String raw){
         if(raw==null||raw.trim().isEmpty()||raw.length()>16000){locationMessage("No valid location text");return;}
         if(deliveryRoute==null||pendingSlot==null||readyStyle==null){locationMessage("Open the route to add a location, then paste or share again");return;}
@@ -2367,7 +2370,7 @@ public class MainActivity extends Activity {
                     locationMessage("No destination coordinates found. Copy the latitude and longitude from Maps instead.");return;
                 }
                 if(value.contains("Location: geo:")){
-                    name=value.substring(0,value.indexOf("Location: geo:")).trim();
+                    name=normalizeOsmAndAddress(value.substring(0,value.indexOf("Location: geo:")).trim());
                     if(name.isEmpty())name=null;
                 }
             }
