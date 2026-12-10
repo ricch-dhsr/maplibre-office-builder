@@ -444,7 +444,8 @@ public class MainActivity extends Activity {
         for(int i=0;i<nodes.size()-1;i++)legs.put(officeLeg(route,nodes.get(i),nodes.get(i+1)));
         route.put("shaping_points",keepShapes(route,stops));
         if(restored==null){for(int i=0;i<legs.length();i++)if(!orderedShapes(route,i).isEmpty())legs.put(i,draftLeg(nodes.get(i),nodes.get(i+1)));}
-        route.put("stops",stops).put("legs",restored==null?legs:restored);if(provider!=null)route.put("provider",provider);updateRouteSummary(route);
+        if(restored==null&&hasDeleted(stops))legs=activeDraftLegs(route,stops);
+        route.put("stops",stops).put("legs",restored==null?legs:restored);if(hasDeleted(stops)){route.put("legs",activeDraftLegs(route,stops));route.put("deleted_routing_version",1);}if(provider!=null)route.put("provider",provider);updateRouteSummary(route);
         String raw=route.toString();RouteInstaller.validate(raw);
         String slot=route.getString("route");android.util.AtomicFile file=RouteInstaller.file(this,slot);
         java.io.FileOutputStream out=file.startWrite();
@@ -539,7 +540,7 @@ public class MainActivity extends Activity {
         if(count>0){
             JSONArray legs=route.getJSONArray("legs"),kept=new JSONArray(),old=shapes(route);
             List<JSONObject> nodes=shapeNodes(route,stops);
-            for(int i=0;i<affected.length;i++)if(affected[i])legs.put(i,draftLeg(nodes.get(i),nodes.get(i+1)));
+            if(hasDeleted(stops))route.put("legs",activeDraftLegs(route,stops));else for(int i=0;i<affected.length;i++)if(affected[i])legs.put(i,draftLeg(nodes.get(i),nodes.get(i+1)));
             for(int i=0;i<old.length();i++){JSONObject shape=old.getJSONObject(i);int leg=shape.optInt("leg",-1);if(leg<0||leg>=affected.length||!affected[leg])kept.put(shape);}
             route.put("shaping_points",kept);updateRouteSummary(route);
         }
@@ -650,9 +651,8 @@ public class MainActivity extends Activity {
                 if(next==index)next=target;else{if(index<next)next--;if(target<=next)next++;}
                 stops=moved;
             }
-            if(action.equals("access")||action.equals("turn")||action.equals("reset_routing")){
-                List<JSONObject> nodes=shapeNodes(route,stops);JSONArray legs=new JSONArray();
-                for(int k=0;k+1<nodes.size();k++)legs.put(draftLeg(nodes.get(k),nodes.get(k+1)));
+            if(action.equals("access")||action.equals("turn")||action.equals("reset_routing")||action.equals("delete")||action.equals("restore")){
+                JSONArray legs=activeDraftLegs(route,stops);
                 saveEdited(route,stops,next,legs,null);
             }else saveEdited(route,stops,next);
         }catch(Exception e){editError(e);}
@@ -698,21 +698,25 @@ public class MainActivity extends Activity {
         List<JSONObject> nodes=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
         JSONArray stops=route.getJSONArray("stops");for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
         if(nodes.size()<2)throw new Exception("At least two route points required");
-        List<JSONObject> routingNodes=new ArrayList<>();
-        for(JSONObject n:nodes){JSONObject copy=new JSONObject(n.toString());if(n.has("access_lat")&&n.has("access_lon"))copy.put("lat",n.getDouble("access_lat")).put("lon",n.getDouble("access_lon"));routingNodes.add(copy);}
-        JSONArray legs=new JSONArray();int start=0;
-        for(int i=1;i<routingNodes.size();i++){
+        List<JSONObject> routingNodes=new ArrayList<>();List<Integer> indexes=new ArrayList<>();
+        for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);if(!activeNode(n))continue;JSONObject copy=new JSONObject(n.toString());if(n.has("access_lat")&&n.has("access_lon"))copy.put("lat",n.getDouble("access_lat")).put("lon",n.getDouble("access_lon"));routingNodes.add(copy);indexes.add(i);}
+        JSONArray legs=new JSONArray();for(int i=0;i<nodes.size()-1;i++)legs.put(skippedLeg());
+        JSONObject routingRoute=new JSONObject(route.toString());JSONArray activeShapes=new JSONArray();
+        for(int i=0;i+1<indexes.size();i++)for(JSONObject shape:orderedShapes(route,indexes.get(i)))activeShapes.put(new JSONObject(shape.toString()).put("leg",i));
+        routingRoute.put("shaping_points",activeShapes);
+        JSONArray activeStops=new JSONArray();for(int i=0;i<stops.length();i++)if(activeNode(stops.getJSONObject(i)))activeStops.put(stops.getJSONObject(i));routingRoute.put("stops",activeStops);
+        int start=0;
+        for(int i=1;i<routingNodes.size()&&! (activeStops.length()==0);i++){
             if(i==routingNodes.size()-1||routingNodes.get(i).optBoolean("turn_at_delivery")){
                 List<JSONObject> segment=new ArrayList<>(routingNodes.subList(start,i+1));
-                JSONArray part=calculateOfficeSegment(route,segment,provider,key,generation,options,start);
-                for(int j=0;j<part.length();j++)legs.put(part.get(j));start=i;
+                JSONArray part=calculateOfficeSegment(routingRoute,segment,provider,key,generation,options,start);
+                for(int j=0;j<part.length();j++)legs.put(indexes.get(start+j),part.get(j));start=i;
             }
         }
-        if(legs.length()!=nodes.size()-1)throw new Exception("Unexpected leg count "+legs.length());
         JSONObject result=new JSONObject(route.toString());
         if(!result.has("original_legs"))result.put("original_legs",route.getJSONArray("legs")).put("office_stops",route.getJSONArray("stops"));
         if(!result.has("original_provider"))result.put("original_provider",route.getString("provider"));
-        result.put("provider",provider).put("legs",legs);updateRouteSummary(result);return RouteInstaller.validate(result.toString());
+        result.put("provider",provider).put("legs",legs).put("deleted_routing_version",1);updateRouteSummary(result);return RouteInstaller.validate(result.toString());
     }
     private JSONArray calculateOfficeSegment(JSONObject route,List<JSONObject> nodes,String provider,String key,long generation,JSONObject options,int offset)throws Exception{
         JSONObject shop=route.optJSONObject("shop");
@@ -1121,10 +1125,22 @@ public class MainActivity extends Activity {
         List<JSONObject> n=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)n.add(shop);for(int i=0;i<stops.length();i++)n.add(stops.getJSONObject(i));if(shop!=null)n.add(shop);return n;
     }
     private String shapeNodeKey(JSONObject n){return n.optString("address","")+"|"+n.optDouble("lat")+"|"+n.optDouble("lon");}
-    private String shapeLegKey(List<JSONObject> n,int i){return shapeNodeKey(n.get(i))+"→"+shapeNodeKey(n.get(i+1));}
+    private boolean activeNode(JSONObject n){return !n.optBoolean("deleted");}
+    private int nextActiveNode(List<JSONObject> n,int i){for(int j=i+1;j<n.size();j++)if(activeNode(n.get(j)))return j;return -1;}
+    private String shapeLegKey(List<JSONObject> n,int i){int j=nextActiveNode(n,i);return !activeNode(n.get(i))||j<0?"":shapeNodeKey(n.get(i))+"→"+shapeNodeKey(n.get(j));}
+    private JSONObject skippedLeg()throws Exception{return new JSONObject().put("points",new JSONArray()).put("summary",new JSONObject().put("lengthInMeters",0).put("travelTimeInSeconds",0));}
+    private JSONArray activeDraftLegs(JSONObject route,JSONArray stops)throws Exception{
+        List<JSONObject> nodes=shapeNodes(route,stops);JSONArray legs=new JSONArray();
+        for(int i=0;i+1<nodes.size();i++){
+            int j=nextActiveNode(nodes,i);
+            legs.put(!activeNode(nodes.get(i))||j<0?skippedLeg():draftLeg(nodes.get(i),nodes.get(j)));
+        }
+        return legs;
+    }
+    private boolean hasDeleted(JSONArray stops){for(int i=0;i<stops.length();i++)if(stops.optJSONObject(i).optBoolean("deleted"))return true;return false;}
     private JSONArray keepShapes(JSONObject route,JSONArray stops)throws Exception{
         List<JSONObject> nodes=shapeNodes(route,stops);JSONArray result=new JSONArray(),old=shapes(route);
-        for(int i=0;i<old.length();i++){JSONObject s=old.getJSONObject(i);for(int j=0;j+1<nodes.size();j++)if(shapeLegKey(nodes,j).equals(s.optString("connection"))){result.put(new JSONObject(s.toString()).put("leg",j));break;}}
+        for(int i=0;i<old.length();i++){JSONObject s=old.getJSONObject(i);for(int j=0;j+1<nodes.size();j++)if(!shapeLegKey(nodes,j).isEmpty()&&shapeLegKey(nodes,j).equals(s.optString("connection"))){result.put(new JSONObject(s.toString()).put("leg",j));break;}}
         return result;
     }
     private void renderShapes(JSONArray points,LatLng preview){
@@ -1169,7 +1185,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){editError(e);}
     }
     private void saveShapeEdit(JSONObject route,int leg)throws Exception{
-        cancelRouting();JSONArray legs=route.getJSONArray("legs");List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));JSONObject draft=draftLeg(nodes.get(leg),nodes.get(leg+1));JSONArray pts=new JSONArray();pts.put(draft.getJSONArray("points").get(0));for(JSONObject s:orderedShapes(route,leg))pts.put(new JSONObject().put("latitude",s.getDouble("lat")).put("longitude",s.getDouble("lon")));pts.put(draft.getJSONArray("points").get(1));draft.put("points",pts);legs.put(leg,draft);updateRouteSummary(route);RouteInstaller.validate(route.toString());writeOfficeRoute(route);refreshOfficeRoute(route.getString("route"));requestRouting();
+        cancelRouting();JSONArray legs=route.getJSONArray("legs");List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));int end=nextActiveNode(nodes,leg);if(!activeNode(nodes.get(leg))||end<0)throw new Exception("No active route leg");JSONObject draft=draftLeg(nodes.get(leg),nodes.get(end));JSONArray pts=new JSONArray();pts.put(draft.getJSONArray("points").get(0));for(JSONObject s:orderedShapes(route,leg))pts.put(new JSONObject().put("latitude",s.getDouble("lat")).put("longitude",s.getDouble("lon")));pts.put(draft.getJSONArray("points").get(1));draft.put("points",pts);legs.put(leg,draft);updateRouteSummary(route);RouteInstaller.validate(route.toString());writeOfficeRoute(route);refreshOfficeRoute(route.getString("route"));requestRouting();
     }
     private List<JSONObject> orderedShapes(JSONObject route,int leg)throws Exception{
         List<JSONObject> list=new ArrayList<>();JSONArray a=shapes(route);for(int i=0;i<a.length();i++){JSONObject s=a.getJSONObject(i);if(s.optInt("leg",-1)==leg)list.add(s);}list.sort((x,y)->Double.compare(x.optDouble("fraction"),y.optDouble("fraction")));return list;
@@ -2599,6 +2615,8 @@ public class MainActivity extends Activity {
             pendingSlot=slot;
             demoRouteShown=false;
             if(readyStyle==null || readyMap==null) return;
+            boolean legacyDeleted=hasDeleted(route.getJSONArray("stops"))&&route.optInt("deleted_routing_version",0)!=1;
+            if(legacyDeleted){route.put("shaping_points",keepShapes(route,route.getJSONArray("stops")));route.put("legs",activeDraftLegs(route,route.getJSONArray("stops"))).put("deleted_routing_version",1);updateRouteSummary(route);writeOfficeRoute(route);}
             int knownAccess=applyKnownRoadAccess(route);
             if(knownAccess>0){RouteInstaller.validate(route.toString());writeOfficeRoute(route);}
             JSONArray stops=route.getJSONArray("stops"), legs=route.getJSONArray("legs");
@@ -2680,6 +2698,7 @@ public class MainActivity extends Activity {
             mileage.setText((unrouted.isEmpty()?String.format(Locale.US,"%.1f mi",meters/1609.344):"Partial: "+String.format(Locale.US,"%.1f mi",meters/1609.344))+"\n"+(timeKnown?(minutes/60>0?minutes/60+" hr ":"")+minutes%60+" min":"Time unavailable")+"\n"+("here".equals(route.optString("provider"))?"HERE":"TomTom"));
             populateDelivery(route,slot);
             saveView();
+            if(legacyDeleted&&prefs().getBoolean("routing_auto",true))requestRouting();
             if(knownAccess>0){
                 Toast.makeText(this,"Applied "+knownAccess+" saved road access points",Toast.LENGTH_LONG).show();
                 if(prefs().getBoolean("routing_auto",true))requestRouting();
