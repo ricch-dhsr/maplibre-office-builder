@@ -729,11 +729,16 @@ public class MainActivity extends Activity {
             for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);String point=n.getDouble("lat")+","+n.getDouble("lon");boolean delivery=shop==null||i+offset>0&&i+offset<route.getJSONArray("stops").length()+1;if(delivery&&i>0&&options.optBoolean("curb"))point+=";sideOfStreetHint="+point+";matchSideOfStreet=always";if(i>0&&i<nodes.size()-1&&options.optBoolean("forward"))point+=";uTurnPermission=avoid";url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",point);if(i+1<nodes.size())for(JSONObject s:orderedShapes(route,i+offset))url.addQueryParameter("via",s.getDouble("lat")+","+s.getDouble("lon")+"!passThrough=true");}
         }
         applyOfficeOptions(url,provider,options);
+        if(prefs().getBoolean("road_diagnostics",false)){
+            if(provider.equals("tomtom"))url.addQueryParameter("instructionsType","coded").addQueryParameter("sectionType","motorway").addQueryParameter("sectionType","importantRoadStretch").addQueryParameter("sectionType","roadShields");
+            else url.addQueryParameter("spans","segmentRef,names,routeNumbers");
+        }
         okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
         synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
         JSONObject response;
         try(okhttp3.Response http=call.execute()){if(!http.isSuccessful()){String detail=http.body()==null?"":http.body().string();detail=detail.replace(key,"[redacted]");logDebug("Routing "+provider+" HTTP "+http.code()+" "+detail.substring(0,Math.min(1500,detail.length())));throw new Exception("HTTP "+http.code());}if(http.body()==null)throw new Exception("Empty response");response=new JSONObject(http.body().string());}
         JSONArray legs=new JSONArray();JSONObject raw=response.getJSONArray("routes").getJSONObject(0);
+        if(prefs().getBoolean("road_diagnostics",false))captureRoadDiagnostics(provider,route,nodes,offset,raw);
         if(provider.equals("tomtom")){JSONArray all=raw.getJSONArray("legs");int cursor=0;for(int i=0;i+1<nodes.size();i++){int count=1+orderedShapes(route,i+offset).size();JSONArray pts=new JSONArray();long meters=0,seconds=0;for(int j=0;j<count;j++){JSONObject l=all.getJSONObject(cursor++),sum=l.getJSONObject("summary");meters+=sum.getLong("lengthInMeters");seconds+=sum.getLong("travelTimeInSeconds");JSONArray pp=l.getJSONArray("points");for(int k=0;k<pp.length();k++)pts.put(pp.get(k));}legs.put(new JSONObject().put("points",pts).put("summary",new JSONObject().put("lengthInMeters",meters).put("travelTimeInSeconds",seconds)));}if(cursor!=all.length())throw new Exception("Unexpected TomTom leg count");}
         else{
             JSONArray sections=raw.getJSONArray("sections");
@@ -741,6 +746,30 @@ public class MainActivity extends Activity {
         }
         if(legs.length()!=nodes.size()-1)throw new Exception("Unexpected leg count "+legs.length());
         return legs;
+    }
+    private synchronized void captureRoadDiagnostics(String provider,JSONObject route,List<JSONObject> nodes,int offset,JSONObject raw){
+        try{
+            JSONArray waypoints=new JSONArray(),shaping=new JSONArray();
+            for(int i=0;i<nodes.size();i++){waypoints.put(nodes.get(i));if(i+1<nodes.size())shaping.put(new JSONObject().put("leg",offset+i).put("points",new JSONArray(orderedShapes(route,offset+i))));}
+            JSONObject record=new JSONObject().put("provider",provider).put("time",System.currentTimeMillis()).put("route",route.optString("route")).put("list_name",route.optString("list_name")).put("segment_offset",offset).put("waypoints",waypoints).put("shaping",shaping).put("response_route",raw);
+            java.io.File file=new java.io.File(getFilesDir(),"road_diagnostics_"+provider+".jsonl");
+            if(offset==0&&file.exists()&&!file.delete())throw new Exception("Cannot reset diagnostic file");
+            try(java.io.FileOutputStream out=new java.io.FileOutputStream(file,true)){out.write((record.toString()+"\n").getBytes(StandardCharsets.UTF_8));}
+            logDebug("ROAD DIAGNOSTICS "+provider+" offset="+offset+" bytes="+file.length());
+        }catch(Exception e){logDebug("ROAD DIAGNOSTICS FAILED "+e);}
+    }
+    private synchronized void exportRoadDiagnostics(){
+        int count=0;
+        try{
+            for(String provider:new String[]{"here","tomtom"}){
+                java.io.File file=new java.io.File(getFilesDir(),"road_diagnostics_"+provider+".jsonl");if(!file.isFile())continue;
+                ContentValues values=new ContentValues();values.put(MediaStore.Downloads.DISPLAY_NAME,"road_diagnostics_"+provider+"_"+System.currentTimeMillis()+".jsonl");values.put(MediaStore.Downloads.MIME_TYPE,"application/octet-stream");values.put(MediaStore.Downloads.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);
+                android.net.Uri uri=getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);if(uri==null)throw new Exception("Cannot create diagnostic export");
+                try(java.io.InputStream in=new java.io.FileInputStream(file);java.io.OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new Exception("Cannot open diagnostic export");byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);}
+                count++;
+            }
+            Toast.makeText(this,count==0?"No road diagnostics yet":count+" road diagnostic files saved to Downloads",Toast.LENGTH_LONG).show();
+        }catch(Exception e){editError(e);}
     }
     private long hereValue(String s,int[] pos)throws Exception{
         String alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";long value=0;int shift=0;
@@ -1450,6 +1479,9 @@ public class MainActivity extends Activity {
         deleteExButton.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Delete EX route?").setMessage("This removes the saved EX route from this tablet.").setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{deleteEx(false);refreshSlotLabels();}).show());
         Button exportButton=new Button(this); exportButton.setText("Export Debug Log / Database Diagnostics");
         exportButton.setOnClickListener(v -> exportDebug()); maintenance.addView(exportButton);
+        Button roadDiagnosticButton=new Button(this);roadDiagnosticButton.setText("Road Routing Diagnostics");
+        roadDiagnosticButton.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Road Routing Diagnostics").setMessage("Enable additional road metadata on routing requests. Select each provider and recalculate the route, then export the diagnostic files. No road avoidance is applied.").setPositiveButton("Enable",(d,w)->{prefs().edit().putBoolean("road_diagnostics",true).apply();requestRouting();}).setNeutralButton("Export",(d,w)->exportRoadDiagnostics()).setNegativeButton("Disable",(d,w)->prefs().edit().putBoolean("road_diagnostics",false).apply()).show());
+        maintenance.addView(roadDiagnosticButton);
         controls.addView(maintenance);
         maintenance.addView(offlineStatus);
         regionPicker.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
