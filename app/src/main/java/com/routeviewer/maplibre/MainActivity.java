@@ -695,6 +695,7 @@ public class MainActivity extends Activity {
     }
     private JSONObject calculateOfficeRoute(JSONObject route,String provider,String key,long generation,JSONObject options)throws Exception{
         if(key.isEmpty())throw new Exception("API key missing");
+        options=new JSONObject(options.toString()).put("_restrictions",enabledRestrictions());
         List<JSONObject> nodes=new ArrayList<>();JSONObject shop=route.optJSONObject("shop");if(shop!=null)nodes.add(shop);
         JSONArray stops=route.getJSONArray("stops");for(int i=0;i<stops.length();i++)nodes.add(stops.getJSONObject(i));if(shop!=null)nodes.add(shop);
         if(nodes.size()<2)throw new Exception("At least two route points required");
@@ -718,6 +719,51 @@ public class MainActivity extends Activity {
         if(!result.has("original_provider"))result.put("original_provider",route.getString("provider"));
         result.put("provider",provider).put("legs",legs).put("deleted_routing_version",1);updateRouteSummary(result);return RouteInstaller.validate(result.toString());
     }
+    private android.util.AtomicFile restrictionBackup(){return new android.util.AtomicFile(new java.io.File(Environment.getExternalStorageDirectory(),"OO Map App/road_restrictions.json"));}
+    private synchronized JSONArray roadRestrictions()throws Exception{
+        String saved=prefs().getString("road_restrictions",null);
+        if(saved!=null)return new JSONArray(saved);
+        if(!accessStorageGranted())throw new Exception("Storage permission required to initialize road restrictions");
+        android.util.AtomicFile f=restrictionBackup();JSONArray a;
+        if(f.getBaseFile().exists()||new java.io.File(f.getBaseFile().getPath()+".bak").exists()){
+            JSONObject root=new JSONObject(new String(f.readFully(),StandardCharsets.UTF_8));if(root.getInt("version")!=1)throw new Exception("Unsupported restrictions backup");a=root.getJSONArray("entries");
+        }else a=new JSONArray();
+        if(!prefs().edit().putString("road_restrictions",a.toString()).commit())throw new Exception("Cannot initialize restrictions");
+        return a;
+    }
+    private JSONArray enabledRestrictions()throws Exception{
+        JSONArray a=roadRestrictions(),b=new JSONArray();for(int i=0;i<a.length();i++){JSONObject x=a.getJSONObject(i);if(x.optBoolean("enabled",true))b.put(x);}return b;
+    }
+    private void saveRestrictions(JSONArray a)throws Exception{
+        if(!prefs().edit().putString("road_restrictions",a.toString()).commit())throw new Exception("Cannot save restrictions");
+        android.util.AtomicFile f=restrictionBackup();java.io.FileOutputStream out=null;
+        try{java.io.File dir=f.getBaseFile().getParentFile();if(!dir.isDirectory()&&!dir.mkdirs())throw new Exception("Cannot create backup folder");out=f.startWrite();out.write(new JSONObject().put("version",1).put("entries",a).toString().getBytes(StandardCharsets.UTF_8));f.finishWrite(out);}
+        catch(Exception e){if(out!=null)f.failWrite(out);Toast.makeText(this,"Restrictions saved internally; backup failed",Toast.LENGTH_LONG).show();}
+        requestRouting();
+    }
+    private void showRestrictions(){
+        try{JSONArray a=roadRestrictions();String[] labels=new String[a.length()+1];for(int i=0;i<a.length();i++){JSONObject x=a.getJSONObject(i);labels[i]=(x.optBoolean("enabled",true)?"✓ ":"Disabled: ")+x.getString("value");}labels[a.length()]="+ Add road restriction";
+            new android.app.AlertDialog.Builder(this).setTitle("Permanent Road Restrictions").setItems(labels,(d,w)->{if(w==a.length())editRestriction(a,-1);else new android.app.AlertDialog.Builder(this).setTitle(labels[w]).setItems(new String[]{"Enable / Disable","Edit","Delete"},(dd,ww)->{try{if(ww==1){editRestriction(a,w);return;}if(ww==0){JSONObject x=a.getJSONObject(w);x.put("enabled",!x.optBoolean("enabled",true));}else a.remove(w);saveRestrictions(a);showRestrictions();}catch(Exception e){editError(e);}}).show();}).setNegativeButton("Close",null).show();
+        }catch(Exception e){editError(e);}
+    }
+    private void editRestriction(JSONArray a,int index){
+        android.widget.EditText input=new android.widget.EditText(this);input.setSingleLine(true);input.setHint("I-91 or exact road name");if(index>=0)input.setText(a.optJSONObject(index).optString("value"));
+        new android.app.AlertDialog.Builder(this).setTitle("Road name or number (both directions)").setView(input).setMessage("Use I-91 for an interstate, US-5 or RT-2 for numbered roads, or the exact road name. Names apply everywhere they match.").setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{String value=input.getText().toString().trim();if(value.isEmpty())throw new Exception("Road name required");for(int i=0;i<a.length();i++)if(i!=index&&roadKey(value).equals(roadKey(a.getJSONObject(i).getString("value"))))throw new Exception("Restriction already exists");JSONObject x=new JSONObject().put("type","road").put("value",value).put("enabled",index<0||a.getJSONObject(index).optBoolean("enabled",true));if(index<0)a.put(x);else a.put(index,x);saveRestrictions(a);showRestrictions();}catch(Exception e){editError(e);}}).show();
+    }
+    private String roadKey(String v){return v.toLowerCase(Locale.US).trim().replaceAll("\\s+"," ").replaceAll("\\s+(north|south|east|west|n|s|e|w)$","").replaceAll("^(interstate|i)[ -]*(\\d+)$","i-$2").replaceAll("^(us|u\\.s\\.)[ -]*(\\d+)$","us-$2").replaceAll("^(rt|route|ma)[ -]*(\\d+)$","rt-$2");}
+    private boolean restricted(JSONArray rules,String value)throws Exception{String k=roadKey(value);if(k.isEmpty())return false;for(int i=0;i<rules.length();i++)if(k.equals(roadKey(rules.getJSONObject(i).getString("value"))))return true;return false;}
+    private boolean restrictedValues(JSONArray rules,JSONArray values)throws Exception{if(values==null)return false;for(int i=0;i<values.length();i++){Object x=values.get(i);if(restricted(rules,x instanceof JSONObject?((JSONObject)x).optString("value"):String.valueOf(x)))return true;}return false;}
+    private java.util.Set<String> hereRestrictedSegments(JSONObject raw,JSONArray rules)throws Exception{
+        java.util.Set<String> hits=new java.util.LinkedHashSet<>();JSONArray sections=raw.getJSONArray("sections");
+        for(int i=0;i<sections.length();i++){JSONArray spans=sections.getJSONObject(i).getJSONArray("spans");if(spans.length()==0)throw new Exception("HERE road metadata missing");for(int j=0;j<spans.length();j++){JSONObject x=spans.getJSONObject(j);if(restrictedValues(rules,x.optJSONArray("names"))||restrictedValues(rules,x.optJSONArray("routeNumbers"))){String ref=x.getString("segmentRef");int hash=ref.indexOf('#');if(hash>=0)ref=ref.substring(0,hash);hits.add(ref);}}}return hits;
+    }
+    private java.util.Set<Integer> tomtomRestrictedLegs(JSONObject raw,JSONArray rules,List<JSONObject> nodes,JSONObject route,int offset)throws Exception{
+        java.util.Set<Integer> hits=new java.util.LinkedHashSet<>();JSONArray sections=raw.getJSONArray("sections"),all=raw.getJSONArray("legs");int[] starts=new int[nodes.size()-1],ends=new int[starts.length];int cursor=0,point=0;
+        for(int i=0;i<starts.length;i++){starts[i]=point;int count=1+orderedShapes(route,offset+i).size();for(int j=0;j<count;j++)point+=Math.max(0,all.getJSONObject(cursor++).getJSONArray("points").length()-1);ends[i]=point;}
+        for(int i=0;i<sections.length();i++){JSONObject x=sections.getJSONObject(i);JSONArray shields=x.optJSONArray("roadShieldReferences");if(shields==null)continue;for(int j=0;j<shields.length();j++){JSONObject sh=shields.getJSONObject(j);String ref=sh.optString("reference"),prefix=ref.equals("usa-interstate")?"I-":ref.equals("usa-us-highway")?"US-":ref.equals("usa-ma-state-route")?"RT-":"";if(!prefix.isEmpty()&&restricted(rules,prefix+sh.optString("shieldContent"))){int a=x.getInt("startPointIndex"),b=x.getInt("endPointIndex");for(int k=0;k<starts.length;k++)if(a<ends[k]&&b>starts[k])hits.add(k);}}}
+        JSONArray instructions=raw.getJSONObject("guidance").getJSONArray("instructions");for(int i=0;i<instructions.length();i++){JSONObject x=instructions.getJSONObject(i);if(restricted(rules,x.optString("street"))||restrictedValues(rules,x.optJSONArray("roadNumbers"))){int p=x.getInt("pointIndex");for(int k=0;k<starts.length;k++)if(p>=starts[k]&&p<ends[k])hits.add(k);}}
+        return hits;
+    }
     private JSONArray calculateOfficeSegment(JSONObject route,List<JSONObject> nodes,String provider,String key,long generation,JSONObject options,int offset)throws Exception{
         JSONObject shop=route.optJSONObject("shop");
         okhttp3.HttpUrl.Builder url;
@@ -729,10 +775,12 @@ public class MainActivity extends Activity {
             for(int i=0;i<nodes.size();i++){JSONObject n=nodes.get(i);String point=n.getDouble("lat")+","+n.getDouble("lon");boolean delivery=shop==null||i+offset>0&&i+offset<route.getJSONArray("stops").length()+1;if(delivery&&i>0&&options.optBoolean("curb"))point+=";sideOfStreetHint="+point+";matchSideOfStreet=always";if(i>0&&i<nodes.size()-1&&options.optBoolean("forward"))point+=";uTurnPermission=avoid";url.addQueryParameter(i==0?"origin":i==nodes.size()-1?"destination":"via",point);if(i+1<nodes.size())for(JSONObject s:orderedShapes(route,i+offset))url.addQueryParameter("via",s.getDouble("lat")+","+s.getDouble("lon")+"!passThrough=true");}
         }
         applyOfficeOptions(url,provider,options);
-        if(prefs().getBoolean("road_diagnostics",false)){
+        JSONArray rules=options.optJSONArray("_restrictions");boolean restrictedMode=rules!=null&&rules.length()>0;
+        if(prefs().getBoolean("road_diagnostics",false)||restrictedMode){
             if(provider.equals("tomtom"))url.addQueryParameter("instructionsType","coded").addQueryParameter("sectionType","motorway").addQueryParameter("sectionType","importantRoadStretch").addQueryParameter("sectionType","roadShields");
             else url.addQueryParameter("spans","segmentRef,names,routeNumbers");
         }
+        if(options.has("_avoid_segments"))url.addQueryParameter("avoid[segments]",options.getString("_avoid_segments"));
         okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
         synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
         JSONObject response;
@@ -745,6 +793,24 @@ public class MainActivity extends Activity {
             for(int i=0;i<sections.length();i++){JSONObject s=sections.getJSONObject(i),sum=s.getJSONObject("summary");legs.put(new JSONObject().put("points",decodeHerePolyline(s.getString("polyline"))).put("summary",new JSONObject().put("lengthInMeters",sum.getLong("length")).put("travelTimeInSeconds",sum.getLong("duration"))));}
         }
         if(legs.length()!=nodes.size()-1)throw new Exception("Unexpected leg count "+legs.length());
+        if(restrictedMode){
+            if(provider.equals("here")){
+                java.util.Set<String> hits=hereRestrictedSegments(raw,rules);
+                if(!hits.isEmpty()){
+                    int attempt=options.optInt("_attempt",0);if(attempt>=4)throw new Exception("Restricted road remains in HERE route");
+                    String prior=options.optString("_avoid_segments");if(!prior.isEmpty())hits.addAll(java.util.Arrays.asList(prior.split(",")));
+                    JSONObject retry=new JSONObject(options.toString()).put("_attempt",attempt+1).put("_avoid_segments",android.text.TextUtils.join(",",hits));
+                    logDebug("ROAD RESTRICTIONS HERE retry "+(attempt+1)+" segments="+hits.size());return calculateOfficeSegment(route,nodes,provider,key,generation,retry,offset);
+                }
+            }else{
+                java.util.Set<Integer> hits=tomtomRestrictedLegs(raw,rules,nodes,route,offset);
+                if(!hits.isEmpty()){
+                    if(options.optBoolean("_retry",false))throw new Exception("Restricted road remains in TomTom route");
+                    for(int i:hits){JSONObject retry=new JSONObject(options.toString()).put("_retry",true).put("highway",true);logDebug("ROAD RESTRICTIONS TomTom retry leg "+(offset+i));JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));}
+                }
+            }
+            logDebug("ROAD RESTRICTIONS no detected violation "+provider+" offset="+offset);
+        }
         return legs;
     }
     private synchronized void captureRoadDiagnostics(String provider,JSONObject route,List<JSONObject> nodes,int offset,JSONObject raw){
@@ -827,7 +893,7 @@ public class MainActivity extends Activity {
             final int addedCount=old.length()-ticketCount;
             final String newOrder=order.toString(),addressList=addresses.toString();
             if(addressList.getBytes(StandardCharsets.UTF_8).length>128*1024)throw new Exception("Address list too large");
-            final boolean recalculate=!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
+            final boolean recalculate=enabledRestrictions().length()>0||!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
             cancelRouting();final long generation=routingGeneration;
             final int mode=routingMode();
             final String tt=recalculate?decryptRoutingKey(prefs().getString("tomtom_key","")):"",here=recalculate?decryptRoutingKey(prefs().getString("here_key","")):"";
@@ -843,7 +909,7 @@ public class MainActivity extends Activity {
                             if(generation!=routingGeneration)return;
                             try{result=calculateOfficeRoute(route,provider,provider.equals("tomtom")?tt:here,generation,provider.equals("tomtom")?ttOptions:hereOptions);ok=true;break;}catch(Exception e){last=e;}
                         }
-                        if(!ok)throw new Exception("Final route calculation failed",last);
+                        if(!ok)throw new Exception("Final route calculation failed: "+(last==null?"unknown":last.getMessage()),last);
                     }
                     for(String key:new String[]{"edit_history","office_stops","original_legs","original_provider","original_stop_count"})result.remove(key);
                     JSONArray stops=result.getJSONArray("stops");
@@ -1482,6 +1548,7 @@ public class MainActivity extends Activity {
         Button roadDiagnosticButton=new Button(this);roadDiagnosticButton.setText("Road Routing Diagnostics");
         roadDiagnosticButton.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Road Routing Diagnostics").setMessage("Enable additional road metadata on routing requests. Select each provider and recalculate the route, then export the diagnostic files. No road avoidance is applied.").setPositiveButton("Enable",(d,w)->{prefs().edit().putBoolean("road_diagnostics",true).apply();requestRouting();}).setNeutralButton("Export",(d,w)->exportRoadDiagnostics()).setNegativeButton("Disable",(d,w)->prefs().edit().putBoolean("road_diagnostics",false).apply()).show());
         maintenance.addView(roadDiagnosticButton);
+        Button restrictionButton=new Button(this);restrictionButton.setText("Permanent Road Restrictions");restrictionButton.setOnClickListener(v->showRestrictions());maintenance.addView(restrictionButton);
         controls.addView(maintenance);
         maintenance.addView(offlineStatus);
         regionPicker.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
