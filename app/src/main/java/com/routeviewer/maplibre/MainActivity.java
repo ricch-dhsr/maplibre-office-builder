@@ -753,9 +753,26 @@ public class MainActivity extends Activity {
     private String roadKey(String v){return v.toLowerCase(Locale.US).trim().replaceAll("\\s+"," ").replaceAll("\\s+(north|south|east|west|n|s|e|w)$","").replaceAll("^(interstate|i)[ -]*(\\d+)$","i-$2").replaceAll("^(us|u\\.s\\.)[ -]*(\\d+)$","us-$2").replaceAll("^(rt|route|ma)[ -]*(\\d+)$","rt-$2");}
     private boolean restricted(JSONArray rules,String value)throws Exception{String k=roadKey(value);if(k.isEmpty())return false;for(int i=0;i<rules.length();i++)if(k.equals(roadKey(rules.getJSONObject(i).getString("value"))))return true;return false;}
     private boolean restrictedValues(JSONArray rules,JSONArray values)throws Exception{if(values==null)return false;for(int i=0;i<values.length();i++){Object x=values.get(i);if(restricted(rules,x instanceof JSONObject?((JSONObject)x).optString("value"):String.valueOf(x)))return true;}return false;}
+    private String hereAvoidanceId(String ref,JSONObject replacements)throws Exception{
+        String base=ref.split("#",2)[0];
+        String[] parts=base.split(":",-1);
+        StringBuilder expanded=new StringBuilder();
+        for(int i=0;i<parts.length;i++){
+            String part=parts[i];
+            if(part.matches("\\$\\d+")){
+                if(replacements==null||!replacements.has(part.substring(1)))throw new Exception("Missing HERE reference replacement "+part);
+                part=replacements.getString(part.substring(1));
+            }
+            if(i>0)expanded.append(':');
+            expanded.append(part);
+        }
+        java.util.regex.Matcher m=java.util.regex.Pattern.compile("(?:^|:)(here:[A-Za-z0-9]+:segment:[0-9]+)$").matcher(expanded.toString());
+        if(!m.find())throw new Exception("Unsupported HERE segment reference "+ref);
+        return m.group(1);
+    }
     private java.util.Set<String> hereRestrictedSegments(JSONObject raw,JSONArray rules)throws Exception{
         java.util.Set<String> hits=new java.util.LinkedHashSet<>();JSONArray sections=raw.getJSONArray("sections");
-        for(int i=0;i<sections.length();i++){JSONArray spans=sections.getJSONObject(i).getJSONArray("spans");if(spans.length()==0)throw new Exception("HERE road metadata missing");for(int j=0;j<spans.length();j++){JSONObject x=spans.getJSONObject(j);if(restrictedValues(rules,x.optJSONArray("names"))||restrictedValues(rules,x.optJSONArray("routeNumbers"))){String ref=x.getString("segmentRef");int hash=ref.indexOf('#');if(hash>=0)ref=ref.substring(0,hash);hits.add(ref);}}}return hits;
+        for(int i=0;i<sections.length();i++){JSONArray spans=sections.getJSONObject(i).getJSONArray("spans");if(spans.length()==0)throw new Exception("HERE road metadata missing");for(int j=0;j<spans.length();j++){JSONObject x=spans.getJSONObject(j);if(restrictedValues(rules,x.optJSONArray("names"))||restrictedValues(rules,x.optJSONArray("routeNumbers"))){String ref=x.getString("segmentRef");String id=hereAvoidanceId(ref,sections.getJSONObject(i).optJSONObject("refReplacements"));if(hits.add(id))logDebug("ROAD RESTRICTIONS HERE segment "+ref+" -> "+id);}}}return hits;
     }
     private java.util.Set<Integer> tomtomRestrictedLegs(JSONObject raw,JSONArray rules,List<JSONObject> nodes,JSONObject route,int offset)throws Exception{
         java.util.Set<Integer> hits=new java.util.LinkedHashSet<>();JSONArray sections=raw.getJSONArray("sections"),all=raw.getJSONArray("legs");int[] starts=new int[nodes.size()-1],ends=new int[starts.length];int cursor=0,point=0;
