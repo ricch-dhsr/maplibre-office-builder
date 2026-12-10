@@ -739,11 +739,61 @@ public class MainActivity extends Activity {
         android.util.AtomicFile f=restrictionBackup();java.io.FileOutputStream out=null;
         try{java.io.File dir=f.getBaseFile().getParentFile();if(!dir.isDirectory()&&!dir.mkdirs())throw new Exception("Cannot create backup folder");out=f.startWrite();out.write(new JSONObject().put("version",1).put("entries",a).toString().getBytes(StandardCharsets.UTF_8));f.finishWrite(out);}
         catch(Exception e){if(out!=null)f.failWrite(out);Toast.makeText(this,"Restrictions saved internally; backup failed",Toast.LENGTH_LONG).show();}
-        requestRouting();
+        renderRestrictions(null);requestRouting();
+    }
+    private boolean sectionSelecting=false;
+    private LatLng sectionStart;
+    private void startSection(){
+        if(readyStyle==null||moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null||shapeDragRoute!=null){Toast.makeText(this,"Complete current edit and open map first",Toast.LENGTH_LONG).show();return;}
+        new android.app.AlertDialog.Builder(this).setTitle("Add road section").setMessage("Long press the beginning and then the end of the road section. Both directions will be restricted.").setNegativeButton("Cancel",null).setPositiveButton("Select",(d,w)->{sectionSelecting=true;sectionStart=null;Toast.makeText(this,"Long press beginning of section",Toast.LENGTH_LONG).show();}).show();
+    }
+    private void selectSectionPoint(LatLng p){
+        if(sectionStart==null){sectionStart=p;Toast.makeText(this,"Long press end of section",Toast.LENGTH_LONG).show();return;}
+        LatLng a=sectionStart;sectionSelecting=false;sectionStart=null;
+        final String key;try{key=decryptRoutingKey(prefs().getString("here_key",""));if(key.isEmpty())throw new Exception("HERE key required to identify section");}catch(Exception e){editError(e);return;}
+        Toast.makeText(this,"Retrieving road section",Toast.LENGTH_SHORT).show();
+        new Thread(()->{try{
+            okhttp3.HttpUrl url=new okhttp3.HttpUrl.Builder().scheme("https").host("router.hereapi.com").addPathSegment("v8").addPathSegment("routes").addQueryParameter("apiKey",key).addQueryParameter("transportMode","car").addQueryParameter("routingMode","short").addQueryParameter("origin",a.getLatitude()+","+a.getLongitude()).addQueryParameter("destination",p.getLatitude()+","+p.getLongitude()).addQueryParameter("return","polyline,summary").addQueryParameter("spans","segmentRef,names").build();
+            JSONObject raw;try(okhttp3.Response res=routingClient.newCall(new okhttp3.Request.Builder().url(url).build()).execute()){if(!res.isSuccessful()||res.body()==null)throw new Exception("Section lookup HTTP "+res.code());raw=new JSONObject(res.body().string()).getJSONArray("routes").getJSONObject(0);}
+            JSONArray pts=new JSONArray(),ids=new JSONArray();java.util.Set<String> unique=new java.util.LinkedHashSet<>();JSONArray sections=raw.getJSONArray("sections");
+            for(int i=0;i<sections.length();i++){JSONObject sec=sections.getJSONObject(i);JSONArray pp=decodeHerePolyline(sec.getString("polyline"));for(int j=0;j<pp.length();j++)pts.put(pp.get(j));JSONArray spans=sec.getJSONArray("spans");for(int j=0;j<spans.length();j++)unique.add(hereAvoidanceId(spans.getJSONObject(j).getString("segmentRef"),sec.optJSONObject("refReplacements")));}
+            for(String id:unique)ids.put(id);if(pts.length()<2||ids.length()==0)throw new Exception("No road geometry or segment IDs");
+            JSONObject rule=new JSONObject().put("type","section").put("enabled",true).put("value","Road section").put("points",pts).put("segments",ids);
+            runOnUiThread(()->confirmSection(rule));
+        }catch(Exception e){runOnUiThread(()->editError(new Exception("Road section lookup failed; check connection and selected points")));}},"section-lookup").start();
+    }
+    private void confirmSection(JSONObject rule){
+        renderRestrictions(rule);android.widget.EditText name=new android.widget.EditText(this);name.setHint("Road name / reason");name.setText("Road section");
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("Confirm highlighted road section").setMessage("Check the red line follows the intended road. HERE may restrict full topology segments beyond the selected endpoints.").setView(name).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{rule.put("value",name.getText().toString().trim().isEmpty()?"Road section":name.getText().toString().trim());JSONArray a=roadRestrictions();a.put(rule);saveRestrictions(a);}catch(Exception e){editError(e);}}).create();dialog.setOnDismissListener(d->renderRestrictions(null));dialog.show();
+    }
+    private void renameSection(JSONArray a,int i){
+        android.widget.EditText name=new android.widget.EditText(this);name.setText(a.optJSONObject(i).optString("value"));new android.app.AlertDialog.Builder(this).setTitle("Edit section description").setView(name).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{a.getJSONObject(i).put("value",name.getText().toString().trim());saveRestrictions(a);showRestrictions();}catch(Exception e){editError(e);}}).show();
+    }
+    private void renderRestrictions(JSONObject preview){
+        if(readyStyle==null)return;
+        try{if(readyStyle.getLayer("restricted-sections")!=null)readyStyle.removeLayer("restricted-sections");if(readyStyle.getSource("restricted-sections-source")!=null)readyStyle.removeSource("restricted-sections-source");
+            JSONArray rules=enabledRestrictions();if(preview!=null)rules.put(preview);List<Feature> features=new ArrayList<>();
+            for(int i=0;i<rules.length();i++){JSONArray pts=rules.getJSONObject(i).optJSONArray("points");if(pts==null)continue;List<Point> line=new ArrayList<>();for(int j=0;j<pts.length();j++){JSONObject p=pts.getJSONObject(j);line.add(checkedPoint(p.getDouble("latitude"),p.getDouble("longitude")));}if(line.size()>1)features.add(Feature.fromGeometry(LineString.fromLngLats(line)));}
+            readyStyle.addSource(new GeoJsonSource("restricted-sections-source",FeatureCollection.fromFeatures(features)));LineLayer layer=new LineLayer("restricted-sections","restricted-sections-source");layer.withProperties(PropertyFactory.lineColor(0xFFD02020),PropertyFactory.lineWidth(6f));readyStyle.addLayer(layer);
+        }catch(Exception e){logDebug("SECTION DISPLAY "+e.getMessage());}
+    }
+    private java.util.Set<String> sectionIds(JSONArray rules)throws Exception{
+        java.util.Set<String> ids=new java.util.LinkedHashSet<>();if(rules!=null)for(int i=0;i<rules.length();i++){JSONArray a=rules.getJSONObject(i).optJSONArray("segments");if(a!=null)for(int j=0;j<a.length();j++)ids.add(a.getString(j));}return ids;
+    }
+    private org.locationtech.jts.geom.Geometry sectionLine(JSONArray pts)throws Exception{
+        org.locationtech.jts.geom.Coordinate[] c=new org.locationtech.jts.geom.Coordinate[pts.length()];for(int i=0;i<c.length;i++){JSONObject p=pts.getJSONObject(i);c[i]=new org.locationtech.jts.geom.Coordinate(p.getDouble("longitude")*82000,p.getDouble("latitude")*111195);}
+        return new org.locationtech.jts.geom.GeometryFactory().createLineString(c);
+    }
+    private JSONArray sectionBoxes(JSONArray rules,JSONArray points)throws Exception{
+        JSONArray boxes=new JSONArray();if(rules==null||points.length()<2)return boxes;org.locationtech.jts.geom.Geometry route=sectionLine(points);
+        for(int i=0;i<rules.length();i++){JSONArray p=rules.getJSONObject(i).optJSONArray("points");if(p==null)continue;org.locationtech.jts.geom.Geometry line=sectionLine(p);if(route.intersection(line.buffer(12)).getLength()<20)continue;
+            int n=Math.min(10,Math.max(1,(int)Math.ceil(line.getLength()/45)));org.locationtech.jts.linearref.LengthIndexedLine indexed=new org.locationtech.jts.linearref.LengthIndexedLine(line);
+            for(int j=0;j<n;j++){org.locationtech.jts.geom.Envelope e=indexed.extractLine(line.getLength()*j/n,line.getLength()*(j+1)/n).getEnvelopeInternal();e.expandBy(8);boxes.put(new JSONObject().put("southWestCorner",new JSONObject().put("latitude",e.getMinY()/111195).put("longitude",e.getMinX()/82000)).put("northEastCorner",new JSONObject().put("latitude",e.getMaxY()/111195).put("longitude",e.getMaxX()/82000)));}
+        }if(boxes.length()>10)throw new Exception("Too many restricted areas on one delivery leg");return boxes;
     }
     private void showRestrictions(){
-        try{JSONArray a=roadRestrictions();String[] labels=new String[a.length()+1];for(int i=0;i<a.length();i++){JSONObject x=a.getJSONObject(i);labels[i]=(x.optBoolean("enabled",true)?"✓ ":"Disabled: ")+x.getString("value");}labels[a.length()]="+ Add road restriction";
-            new android.app.AlertDialog.Builder(this).setTitle("Permanent Road Restrictions").setItems(labels,(d,w)->{if(w==a.length())editRestriction(a,-1);else new android.app.AlertDialog.Builder(this).setTitle(labels[w]).setItems(new String[]{"Enable / Disable","Edit","Delete"},(dd,ww)->{try{if(ww==1){editRestriction(a,w);return;}if(ww==0){JSONObject x=a.getJSONObject(w);x.put("enabled",!x.optBoolean("enabled",true));}else a.remove(w);saveRestrictions(a);showRestrictions();}catch(Exception e){editError(e);}}).show();}).setNegativeButton("Close",null).show();
+        try{JSONArray a=roadRestrictions();String[] labels=new String[a.length()+2];for(int i=0;i<a.length();i++){JSONObject x=a.getJSONObject(i);labels[i]=(x.optBoolean("enabled",true)?"✓ ":"Disabled: ")+x.getString("value");}labels[a.length()]="+ Add road restriction";labels[a.length()+1]="+ Add road section";
+            new android.app.AlertDialog.Builder(this).setTitle("Permanent Road Restrictions").setItems(labels,(d,w)->{if(w==a.length()+1)startSection();else if(w==a.length())editRestriction(a,-1);else new android.app.AlertDialog.Builder(this).setTitle(labels[w]).setItems(new String[]{"Enable / Disable","Edit","Delete"},(dd,ww)->{try{if(ww==1){if(a.getJSONObject(w).optString("type").equals("section"))renameSection(a,w);else editRestriction(a,w);return;}if(ww==0){JSONObject x=a.getJSONObject(w);x.put("enabled",!x.optBoolean("enabled",true));}else a.remove(w);saveRestrictions(a);showRestrictions();}catch(Exception e){editError(e);}}).show();}).setNegativeButton("Close",null).show();
         }catch(Exception e){editError(e);}
     }
     private void editRestriction(JSONArray a,int index){
@@ -751,7 +801,7 @@ public class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this).setTitle("Road name or number (both directions)").setView(input).setMessage("Use I-91 for an interstate, US-5 or RT-2 for numbered roads, or the exact road name. Names apply everywhere they match.").setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{try{String value=input.getText().toString().trim();if(value.isEmpty())throw new Exception("Road name required");for(int i=0;i<a.length();i++)if(i!=index&&roadKey(value).equals(roadKey(a.getJSONObject(i).getString("value"))))throw new Exception("Restriction already exists");JSONObject x=new JSONObject().put("type","road").put("value",value).put("enabled",index<0||a.getJSONObject(index).optBoolean("enabled",true));if(index<0)a.put(x);else a.put(index,x);saveRestrictions(a);showRestrictions();}catch(Exception e){editError(e);}}).show();
     }
     private String roadKey(String v){return v.toLowerCase(Locale.US).trim().replaceAll("\\s+"," ").replaceAll("\\s+(north|south|east|west|n|s|e|w)$","").replaceAll("^(interstate|i)[ -]*(\\d+)$","i-$2").replaceAll("^(us|u\\.s\\.)[ -]*(\\d+)$","us-$2").replaceAll("^(rt|route|ma)[ -]*(\\d+)$","rt-$2");}
-    private boolean restricted(JSONArray rules,String value)throws Exception{String k=roadKey(value);if(k.isEmpty())return false;for(int i=0;i<rules.length();i++)if(k.equals(roadKey(rules.getJSONObject(i).getString("value"))))return true;return false;}
+    private boolean restricted(JSONArray rules,String value)throws Exception{String k=roadKey(value);if(k.isEmpty())return false;for(int i=0;i<rules.length();i++)if(!rules.getJSONObject(i).optString("type").equals("section")&&k.equals(roadKey(rules.getJSONObject(i).getString("value"))))return true;return false;}
     private boolean restrictedValues(JSONArray rules,JSONArray values)throws Exception{if(values==null)return false;for(int i=0;i<values.length();i++){Object x=values.get(i);if(restricted(rules,x instanceof JSONObject?((JSONObject)x).optString("value"):String.valueOf(x)))return true;}return false;}
     private String hereAvoidanceId(String ref,JSONObject replacements)throws Exception{
         String base=ref.split("#",2)[0];
@@ -797,8 +847,12 @@ public class MainActivity extends Activity {
             if(provider.equals("tomtom"))url.addQueryParameter("instructionsType","coded").addQueryParameter("sectionType","motorway").addQueryParameter("sectionType","importantRoadStretch").addQueryParameter("sectionType","roadShields");
             else url.addQueryParameter("spans","segmentRef,names,routeNumbers");
         }
-        if(options.has("_avoid_segments"))url.addQueryParameter("avoid[segments]",options.getString("_avoid_segments"));
-        okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
+        java.util.Set<String> blocked=sectionIds(rules);
+        if(options.has("_avoid_segments"))blocked.addAll(java.util.Arrays.asList(options.getString("_avoid_segments").split(",")));
+        if(provider.equals("here")&&!blocked.isEmpty())url.addQueryParameter("avoid[segments]",android.text.TextUtils.join(",",blocked));
+        okhttp3.Request.Builder request=new okhttp3.Request.Builder().url(url.build());
+        if(provider.equals("tomtom")&&options.has("_section_boxes"))request.post(okhttp3.RequestBody.create(new JSONObject().put("avoidAreas",new JSONObject().put("rectangles",options.getJSONArray("_section_boxes"))).toString(),okhttp3.MediaType.parse("application/json")));
+        okhttp3.Call call=routingClient.newCall(request.build());
         synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
         JSONObject response;
         try(okhttp3.Response http=call.execute()){if(!http.isSuccessful()){String detail=http.body()==null?"":http.body().string();detail=detail.replace(key,"[redacted]");logDebug("Routing "+provider+" HTTP "+http.code()+" "+detail.substring(0,Math.min(1500,detail.length())));throw new Exception("HTTP "+http.code());}if(http.body()==null)throw new Exception("Empty response");response=new JSONObject(http.body().string());}
@@ -813,6 +867,7 @@ public class MainActivity extends Activity {
         if(restrictedMode){
             if(provider.equals("here")){
                 java.util.Set<String> hits=hereRestrictedSegments(raw,rules);
+                if(!sectionIds(rules).isEmpty()){JSONArray secs=raw.getJSONArray("sections");for(int i=0;i<secs.length();i++){JSONObject sec=secs.getJSONObject(i);JSONArray spans=sec.getJSONArray("spans");for(int j=0;j<spans.length();j++){JSONObject span=spans.getJSONObject(j);if(span.has("segmentRef")&&sectionIds(rules).contains(hereAvoidanceId(span.getString("segmentRef"),sec.optJSONObject("refReplacements"))))throw new Exception("HERE returned restricted road section");}}}
                 if(!hits.isEmpty()){
                     int attempt=options.optInt("_attempt",0);if(attempt>=4)throw new Exception("Restricted road remains in HERE route");
                     String prior=options.optString("_avoid_segments");if(!prior.isEmpty())hits.addAll(java.util.Arrays.asList(prior.split(",")));
@@ -824,6 +879,12 @@ public class MainActivity extends Activity {
                 if(!hits.isEmpty()){
                     if(options.optBoolean("_retry",false))throw new Exception("Restricted road remains in TomTom route");
                     for(int i:hits){JSONObject retry=new JSONObject(options.toString()).put("_retry",true).put("highway",true);logDebug("ROAD RESTRICTIONS TomTom retry leg "+(offset+i));JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));}
+                }
+            }
+            if(provider.equals("tomtom")&&!sectionIds(rules).isEmpty()){
+                for(int i=0;i<legs.length();i++){JSONArray boxes=sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"));if(boxes.length()==0)continue;
+                    if(options.has("_section_boxes"))throw new Exception("TomTom returned restricted road section");
+                    JSONObject retry=new JSONObject(options.toString()).put("_section_boxes",boxes);logDebug("ROAD SECTION TomTom retry leg "+(offset+i)+" boxes="+boxes.length());JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));
                 }
             }
             logDebug("ROAD RESTRICTIONS no detected violation "+provider+" offset="+offset);
@@ -1303,6 +1364,7 @@ public class MainActivity extends Activity {
         List<JSONObject> list=new ArrayList<>();JSONArray a=shapes(route);for(int i=0;i<a.length();i++){JSONObject s=a.getJSONObject(i);if(s.optInt("leg",-1)==leg)list.add(s);}list.sort((x,y)->Double.compare(x.optDouble("fraction"),y.optDouble("fraction")));return list;
     }
     private boolean handleMapLongPress(LatLng point){
+        if(sectionSelecting){selectSectionPoint(point);return true;}
         if(moveOriginal!=null)return true;
         if(relocatingRoute!=null){
             JSONObject expected=relocatingRoute;int index=relocatingIndex;boolean access=selectingAccess,known=selectingKnownAddress;selectingAccess=false;selectingKnownAddress=false;relocatingRoute=null;relocatingIndex=-1;cancelDraft();
@@ -1680,6 +1742,7 @@ public class MainActivity extends Activity {
                 originalRoadFilters.clear();
                 originalStreetSizes.clear();
                 readyStyle = style;
+                renderRestrictions(null);
                 mapWidths.clear();mapColors.clear();applyMapAppearance();
                 renderTruck();
                 updateHouseDensity();
