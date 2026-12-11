@@ -1482,7 +1482,7 @@ public class MainActivity extends Activity {
         try{
             int index=shapeHit(point);int leg;LatLng start=point;
             if(index>=0){JSONObject s=shapes(deliveryRoute).getJSONObject(index);leg=s.getInt("leg");start=new LatLng(s.getDouble("lat"),s.getDouble("lon"));}
-            else{double[] hit=nearestLeg(deliveryRoute.getJSONArray("legs"),point.getLatitude(),point.getLongitude());leg=(int)hit[0];if(leg<0)return false;start=new LatLng(hit[2],hit[3]);android.graphics.PointF a=readyMap.getProjection().toScreenLocation(point),b=readyMap.getProjection().toScreenLocation(start);if(Math.hypot(a.x-b.x,a.y-b.y)>dp(18))return false;}
+            else{double[] hit=nearestLeg(deliveryRoute.getJSONArray("legs"),point.getLatitude(),point.getLongitude(),true);leg=(int)hit[0];if(leg<0)return false;start=new LatLng(hit[2],hit[3]);android.graphics.PointF a=readyMap.getProjection().toScreenLocation(point),b=readyMap.getProjection().toScreenLocation(start);if(Math.hypot(a.x-b.x,a.y-b.y)>dp(18))return false;}
             shapeDragRoute=deliveryRoute;shapeDragLeg=leg;shapeDragIndex=index;shapeDragStart=start;shapeDragPoint=start;shapeMoved=false;renderShapes(shapes(deliveryRoute),start);return true;
         }catch(Exception e){return false;}
     }
@@ -1492,7 +1492,18 @@ public class MainActivity extends Activity {
         if(expected==null||expected!=deliveryRoute)return;
         renderShapes(shapes(expected),null);
         if(!commit||!moved)return;
+        try{
+            List<JSONObject> nodes=shapeNodes(expected,expected.getJSONArray("stops"));int to=nextActiveNode(nodes,leg);
+            if(to<0||!activeNode(nodes.get(leg)))throw new Exception("No active route leg");
+            if(index<0&&expected.getJSONArray("legs").getJSONObject(leg).optBoolean("unrouted")){
+                new android.app.AlertDialog.Builder(this).setTitle("Shape uncalculated leg").setMessage(nodes.get(leg).optString("address","Shop")+" → "+nodes.get(to).optString("address","Shop")).setNegativeButton("Cancel",null).setPositiveButton("Apply",(d,w)->commitShapeDrag(expected,leg,index,start,end)).show();
+            }else commitShapeDrag(expected,leg,index,start,end);
+        }catch(Exception e){editError(e);}
+    }
+    private void commitShapeDrag(JSONObject expected,int leg,int index,LatLng start,LatLng end){
+        if(expected!=deliveryRoute)return;
         try{JSONObject route=currentForEdit(expected);rememberEdit(route);JSONArray old=shapes(route),next=new JSONArray();List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));
+            logDebug("SHAPE EDIT leg="+leg+" connection="+shapeLegKey(nodes,leg)+" target="+end.getLatitude()+","+end.getLongitude());
             JSONObject s=index>=0?new JSONObject(old.getJSONObject(index).toString()):new JSONObject().put("leg",leg).put("connection",shapeLegKey(nodes,leg)).put("fraction",shapeFraction(route.getJSONArray("legs").getJSONObject(leg),start));
             s.put("lat",end.getLatitude()).put("lon",end.getLongitude());
             for(int i=0;i<old.length();i++)if(i!=index)next.put(old.get(i));next.put(s);route.put("shaping_points",next);saveShapeEdit(route,leg);
@@ -2637,10 +2648,13 @@ public class MainActivity extends Activity {
     private String draftSlot, draftAddress="";
     private int draftIndex;
     private double[] nearestLeg(JSONArray legs, double lat,double lon) throws Exception {
+        return nearestLeg(legs,lat,lon,false);
+    }
+    private double[] nearestLeg(JSONArray legs, double lat,double lon,boolean includeUnrouted) throws Exception {
         double best=Double.POSITIVE_INFINITY,second=best,blat=lat,blon=lon;int leg=-1;
         double scale=Math.cos(Math.toRadians(lat));
         for(int i=0;i<legs.length();i++){
-            JSONObject l=legs.getJSONObject(i);if(l.optBoolean("unrouted"))continue;
+            JSONObject l=legs.getJSONObject(i);if(!includeUnrouted&&l.optBoolean("unrouted"))continue;
             JSONArray pts=l.getJSONArray("points");double local=Double.POSITIVE_INFINITY,la=lat,lo=lon;
             for(int j=1;j<pts.length();j++){
                 JSONObject p=pts.getJSONObject(j-1),q=pts.getJSONObject(j);
