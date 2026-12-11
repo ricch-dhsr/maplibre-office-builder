@@ -792,6 +792,78 @@ public class MainActivity extends Activity {
             area.append(";r=").append(radius);areas.add(area.toString());
         }return android.text.TextUtils.join("|",areas);
     }
+    private boolean ttDiagnosticRunning;
+    private String diagnosticPoint(JSONObject n)throws Exception{
+        return n.has("access_lat")&&n.has("access_lon")?n.getDouble("access_lat")+","+n.getDouble("access_lon"):n.getDouble("lat")+","+n.getDouble("lon");
+    }
+    private void startTomTomDiagnostics(){
+        if(ttDiagnosticRunning){Toast.makeText(this,"Diagnostics already running",Toast.LENGTH_SHORT).show();return;}
+        try{
+            if(deliveryRoute==null)throw new Exception("Load the West Street test route first");
+            JSONObject a=null,b=null;JSONArray stops=deliveryRoute.getJSONArray("stops");
+            for(int i=0;i<stops.length();i++){JSONObject n=stops.getJSONObject(i);String name=n.optString("address").toLowerCase(Locale.US);if(name.startsWith("257 west street"))a=n;if(name.startsWith("114 west street"))b=n;}
+            if(a==null||b==null)throw new Exception("Both 257 and 114 West Street must be in the loaded route");
+            JSONArray rules=enabledRestrictions(),selected=new JSONArray();
+            for(int i=0;i<rules.length();i++){JSONObject rule=rules.getJSONObject(i);if(rule.optString("type").equals("section")&&rule.optString("value").toLowerCase(Locale.US).contains("west street"))selected.put(rule);}
+            if(selected.length()!=1)throw new Exception("Enable exactly one West Street section");
+            final String origin=diagnosticPoint(a),destination=diagnosticPoint(b),key=decryptRoutingKey(prefs().getString("tomtom_key",""));
+            if(key.isEmpty())throw new Exception("TomTom API key required");
+            final JSONObject options=officeOptions("tomtom");
+            android.widget.LinearLayout panel=new android.widget.LinearLayout(this);panel.setOrientation(1);
+            android.widget.EditText north=new android.widget.EditText(this),via=new android.widget.EditText(this);
+            north.setHint("Test 6: farther north latitude,longitude");via.setHint("Test 7: detour latitude,longitude");
+            panel.addView(north);panel.addView(via);
+            new android.app.AlertDialog.Builder(this).setTitle("TomTom seven-test diagnostics").setMessage("Enter a road point north of 257 West Street and a detour point on the alternate road toward 114 West Street. Seven API requests; no route changes.").setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Run",(d,w)->{
+                try{String n=diagnosticCoordinate(north.getText().toString()),v=diagnosticCoordinate(via.getText().toString());runTomTomDiagnostics(origin,destination,n,v,key,options,rules,selected);}catch(Exception e){editError(e);}
+            }).show();
+        }catch(Exception e){editError(e);}
+    }
+    private String diagnosticCoordinate(String value)throws Exception{
+        String[] p=value.trim().split("[,\\\\s]+");if(p.length!=2)throw new Exception("Enter both test coordinates");
+        double lat=Double.parseDouble(p[0]),lon=Double.parseDouble(p[1]);if(!Double.isFinite(lat)||!Double.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)throw new Exception("Invalid coordinates");return lat+","+lon;
+    }
+    private void runTomTomDiagnostics(String a,String b,String north,String via,String key,JSONObject options,JSONArray rules,JSONArray selected){
+        ttDiagnosticRunning=true;Toast.makeText(this,"Running seven TomTom tests",Toast.LENGTH_LONG).show();
+        new Thread(()->{
+            try{
+                org.locationtech.jts.geom.Envelope e=sectionLine(selected.getJSONObject(0).getJSONArray("points")).getEnvelopeInternal();e.expandBy(25);
+                JSONArray boxes=new JSONArray().put(new JSONObject().put("southWestCorner",new JSONObject().put("latitude",e.getMinY()/111195).put("longitude",e.getMinX()/82000)).put("northEastCorner",new JSONObject().put("latitude",e.getMaxY()/111195).put("longitude",e.getMaxX()/82000)));
+                String body=new JSONObject().put("avoidAreas",new JSONObject().put("rectangles",boxes)).toString();
+                String[] names={"baseline","single rectangle","alternatives","rectangle and alternatives","reverse with rectangle","north origin with rectangle","detour waypoint"};
+                String[] paths={a+":"+b,a+":"+b,a+":"+b,a+":"+b,b+":"+a,north+":"+b,a+":"+via+":"+b};
+                JSONArray results=new JSONArray();
+                okhttp3.OkHttpClient client=new okhttp3.OkHttpClient.Builder().callTimeout(45,java.util.concurrent.TimeUnit.SECONDS).build();
+                for(int i=0;i<7;i++){
+                    JSONObject test=new JSONObject().put("test",i+1).put("name",names[i]).put("path",paths[i]);results.put(test);
+                    try{
+                        okhttp3.HttpUrl.Builder u=new okhttp3.HttpUrl.Builder().scheme("https").host("api.tomtom.com").addPathSegment("routing").addPathSegment("1").addPathSegment("calculateRoute").addPathSegment(paths[i]).addPathSegment("json").addQueryParameter("key",key).addQueryParameter("computeBestOrder","false").addQueryParameter("instructionsType","coded").addQueryParameter("sectionType","motorway").addQueryParameter("sectionType","importantRoadStretch").addQueryParameter("sectionType","roadShields");
+                        applyOfficeOptions(u,"tomtom",options);
+                        if(i==2||i==3)u.addQueryParameter("maxAlternatives","5");
+                        okhttp3.Request.Builder req=new okhttp3.Request.Builder().url(u.build());
+                        if(i==1||i==3||i==4||i==5){req.post(okhttp3.RequestBody.create(body,okhttp3.MediaType.parse("application/json")));test.put("body",new JSONObject(body));}
+                        test.put("url",u.build().newBuilder().removeAllQueryParameters("key").build().toString());
+                        try(okhttp3.Response http=client.newCall(req.build()).execute()){
+                            String raw=http.body()==null?"":http.body().string();raw=raw.replace(key,"[redacted]");test.put("http",http.code());
+                            if(!http.isSuccessful()){test.put("error",raw);continue;}
+                            JSONObject response=new JSONObject(raw);test.put("response",response);JSONArray routes=response.getJSONArray("routes"),checks=new JSONArray();test.put("checks",checks);
+                            for(int j=0;j<routes.length();j++){
+                                JSONObject route=routes.getJSONObject(j);JSONArray legs=route.getJSONArray("legs"),pts=new JSONArray();
+                                for(int k=0;k<legs.length();k++){JSONArray pp=legs.getJSONObject(k).getJSONArray("points");for(int m=0;m<pp.length();m++)pts.put(pp.get(m));}
+                                boolean violation=sectionBoxes(rules,pts,25).length()>0;
+                                checks.put(new JSONObject().put("route",j).put("section_violation",violation).put("summary",route.getJSONObject("summary")));
+                            }
+                        }
+                    }catch(Exception ex){test.put("error",String.valueOf(ex.getMessage()).replace(key,"[redacted]"));}
+                }
+                JSONObject report=new JSONObject().put("restrictions",rules).put("options",options).put("tests",results);
+                ContentValues values=new ContentValues();values.put(MediaStore.Downloads.DISPLAY_NAME,"tomtom_seven_tests_"+System.currentTimeMillis()+".json");values.put(MediaStore.Downloads.MIME_TYPE,"application/json");values.put(MediaStore.Downloads.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);
+                android.net.Uri uri=getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);if(uri==null)throw new Exception("Cannot create report");
+                try(java.io.OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new Exception("Cannot open report");out.write(report.toString(2).getBytes(StandardCharsets.UTF_8));}
+                runOnUiThread(()->Toast.makeText(this,"Seven-test report saved to Downloads",Toast.LENGTH_LONG).show());
+            }catch(Exception ex){runOnUiThread(()->Toast.makeText(this,"Diagnostics failed: "+String.valueOf(ex.getMessage()).replace(key,"[redacted]"),Toast.LENGTH_LONG).show());}
+            finally{runOnUiThread(()->ttDiagnosticRunning=false);}
+        },"tomtom-seven-tests").start();
+    }
     private JSONArray sectionBoxes(JSONArray rules,JSONArray points,int radius)throws Exception{
         JSONArray boxes=new JSONArray();if(rules==null||points.length()<2)return boxes;org.locationtech.jts.geom.Geometry route=sectionLine(points);
         for(int i=0;i<rules.length();i++){JSONArray p=rules.getJSONObject(i).optJSONArray("points");if(p==null)continue;org.locationtech.jts.geom.Geometry line=sectionLine(p);if(route.intersection(line.buffer(12)).getLength()<20)continue;
@@ -1654,6 +1726,7 @@ public class MainActivity extends Activity {
         Button roadDiagnosticButton=new Button(this);roadDiagnosticButton.setText("Road Routing Diagnostics");
         roadDiagnosticButton.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Road Routing Diagnostics").setMessage("Enable additional road metadata on routing requests. Select each provider and recalculate the route, then export the diagnostic files. No road avoidance is applied.").setPositiveButton("Enable",(d,w)->{prefs().edit().putBoolean("road_diagnostics",true).apply();requestRouting();}).setNeutralButton("Export",(d,w)->exportRoadDiagnostics()).setNegativeButton("Disable",(d,w)->prefs().edit().putBoolean("road_diagnostics",false).apply()).show());
         maintenance.addView(roadDiagnosticButton);
+        Button sevenTests=new Button(this);sevenTests.setText("TomTom Seven-Test Diagnostics");sevenTests.setOnClickListener(v->startTomTomDiagnostics());maintenance.addView(sevenTests);
         Button restrictionButton=new Button(this);restrictionButton.setText("Permanent Road Restrictions");restrictionButton.setOnClickListener(v->showRestrictions());maintenance.addView(restrictionButton);
         controls.addView(maintenance);
         maintenance.addView(offlineStatus);
