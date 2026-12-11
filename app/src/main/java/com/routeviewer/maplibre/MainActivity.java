@@ -784,11 +784,19 @@ public class MainActivity extends Activity {
         org.locationtech.jts.geom.Coordinate[] c=new org.locationtech.jts.geom.Coordinate[pts.length()];for(int i=0;i<c.length;i++){JSONObject p=pts.getJSONObject(i);c[i]=new org.locationtech.jts.geom.Coordinate(p.getDouble("longitude")*82000,p.getDouble("latitude")*111195);}
         return new org.locationtech.jts.geom.GeometryFactory().createLineString(c);
     }
-    private JSONArray sectionBoxes(JSONArray rules,JSONArray points)throws Exception{
+    private String hereSectionAreas(JSONArray rules,int radius)throws Exception{
+        List<String> areas=new ArrayList<>();if(rules==null)return "";
+        for(int i=0;i<rules.length();i++){JSONArray pts=rules.getJSONObject(i).optJSONArray("points");if(pts==null||pts.length()<2)continue;
+            StringBuilder area=new StringBuilder("corridor:");
+            for(int j=0;j<pts.length();j++){JSONObject p=pts.getJSONObject(j);if(j>0)area.append(';');area.append(p.getDouble("latitude")).append(',').append(p.getDouble("longitude"));}
+            area.append(";r=").append(radius);areas.add(area.toString());
+        }return android.text.TextUtils.join("|",areas);
+    }
+    private JSONArray sectionBoxes(JSONArray rules,JSONArray points,int radius)throws Exception{
         JSONArray boxes=new JSONArray();if(rules==null||points.length()<2)return boxes;org.locationtech.jts.geom.Geometry route=sectionLine(points);
         for(int i=0;i<rules.length();i++){JSONArray p=rules.getJSONObject(i).optJSONArray("points");if(p==null)continue;org.locationtech.jts.geom.Geometry line=sectionLine(p);if(route.intersection(line.buffer(12)).getLength()<20)continue;
             int n=Math.min(10,Math.max(1,(int)Math.ceil(line.getLength()/45)));org.locationtech.jts.linearref.LengthIndexedLine indexed=new org.locationtech.jts.linearref.LengthIndexedLine(line);
-            for(int j=0;j<n;j++){org.locationtech.jts.geom.Envelope e=indexed.extractLine(line.getLength()*j/n,line.getLength()*(j+1)/n).getEnvelopeInternal();e.expandBy(8);boxes.put(new JSONObject().put("southWestCorner",new JSONObject().put("latitude",e.getMinY()/111195).put("longitude",e.getMinX()/82000)).put("northEastCorner",new JSONObject().put("latitude",e.getMaxY()/111195).put("longitude",e.getMaxX()/82000)));}
+            for(int j=0;j<n;j++){org.locationtech.jts.geom.Envelope e=indexed.extractLine(line.getLength()*j/n,line.getLength()*(j+1)/n).getEnvelopeInternal();e.expandBy(radius);boxes.put(new JSONObject().put("southWestCorner",new JSONObject().put("latitude",e.getMinY()/111195).put("longitude",e.getMinX()/82000)).put("northEastCorner",new JSONObject().put("latitude",e.getMaxY()/111195).put("longitude",e.getMaxX()/82000)));}
         }if(boxes.length()>10)throw new Exception("Too many restricted areas on one delivery leg");return boxes;
     }
     private void showRestrictions(){
@@ -847,11 +855,19 @@ public class MainActivity extends Activity {
             if(provider.equals("tomtom"))url.addQueryParameter("instructionsType","coded").addQueryParameter("sectionType","motorway").addQueryParameter("sectionType","importantRoadStretch").addQueryParameter("sectionType","roadShields");
             else url.addQueryParameter("spans","segmentRef,names,routeNumbers");
         }
-        java.util.Set<String> blocked=sectionIds(rules);
+        java.util.Set<String> blocked=new java.util.LinkedHashSet<>();
         if(options.has("_avoid_segments"))blocked.addAll(java.util.Arrays.asList(options.getString("_avoid_segments").split(",")));
         if(provider.equals("here")&&!blocked.isEmpty())url.addQueryParameter("avoid[segments]",android.text.TextUtils.join(",",blocked));
+        if(provider.equals("here")){
+            String areas=hereSectionAreas(rules,options.optInt("_section_radius",25));
+            if(!areas.isEmpty()){url.addQueryParameter("avoid[areas]",areas);logDebug("ROAD SECTION HERE avoid[areas]="+areas);}
+        }
         okhttp3.Request.Builder request=new okhttp3.Request.Builder().url(url.build());
-        if(provider.equals("tomtom")&&options.has("_section_boxes"))request.post(okhttp3.RequestBody.create(new JSONObject().put("avoidAreas",new JSONObject().put("rectangles",options.getJSONArray("_section_boxes"))).toString(),okhttp3.MediaType.parse("application/json")));
+        if(provider.equals("tomtom")&&options.has("_section_boxes")){
+            String body=new JSONObject().put("avoidAreas",new JSONObject().put("rectangles",options.getJSONArray("_section_boxes"))).toString();
+            logDebug("ROAD SECTION TomTom POST "+body);
+            request.post(okhttp3.RequestBody.create(body,okhttp3.MediaType.parse("application/json")));
+        }
         okhttp3.Call call=routingClient.newCall(request.build());
         synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
         JSONObject response;
@@ -867,7 +883,6 @@ public class MainActivity extends Activity {
         if(restrictedMode){
             if(provider.equals("here")){
                 java.util.Set<String> hits=hereRestrictedSegments(raw,rules);
-                if(!sectionIds(rules).isEmpty()){JSONArray secs=raw.getJSONArray("sections");for(int i=0;i<secs.length();i++){JSONObject sec=secs.getJSONObject(i);JSONArray spans=sec.getJSONArray("spans");for(int j=0;j<spans.length();j++){JSONObject span=spans.getJSONObject(j);if(span.has("segmentRef")&&sectionIds(rules).contains(hereAvoidanceId(span.getString("segmentRef"),sec.optJSONObject("refReplacements"))))throw new Exception("HERE returned restricted road section");}}}
                 if(!hits.isEmpty()){
                     int attempt=options.optInt("_attempt",0);if(attempt>=4)throw new Exception("Restricted road remains in HERE route");
                     String prior=options.optString("_avoid_segments");if(!prior.isEmpty())hits.addAll(java.util.Arrays.asList(prior.split(",")));
@@ -881,10 +896,22 @@ public class MainActivity extends Activity {
                     for(int i:hits){JSONObject retry=new JSONObject(options.toString()).put("_retry",true).put("highway",true);logDebug("ROAD RESTRICTIONS TomTom retry leg "+(offset+i));JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));}
                 }
             }
+            if(provider.equals("here")&&!sectionIds(rules).isEmpty()){
+                JSONArray secs=raw.getJSONArray("sections");
+                for(int i=0;i<secs.length();i++){JSONArray notices=secs.getJSONObject(i).optJSONArray("notices");if(notices!=null)logDebug("ROAD SECTION HERE notices "+notices);}
+                for(int i=0;i<legs.length();i++){
+                    if(sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),25).length()==0)continue;
+                    int radius=options.optInt("_section_radius",25);
+                    if(radius>=50)throw new Exception("HERE returned restricted road section");
+                    JSONObject retry=new JSONObject(options.toString()).put("_section_radius",50);
+                    logDebug("ROAD SECTION HERE retry leg "+(offset+i)+" radius=50");
+                    JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));
+                }
+            }
             if(provider.equals("tomtom")&&!sectionIds(rules).isEmpty()){
-                for(int i=0;i<legs.length();i++){JSONArray boxes=sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"));if(boxes.length()==0)continue;
-                    if(options.has("_section_boxes"))throw new Exception("TomTom returned restricted road section");
-                    JSONObject retry=new JSONObject(options.toString()).put("_section_boxes",boxes);logDebug("ROAD SECTION TomTom retry leg "+(offset+i)+" boxes="+boxes.length());JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));
+                for(int i=0;i<legs.length();i++){int radius=options.optInt("_section_radius",25);JSONArray boxes=sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),radius);if(boxes.length()==0)continue;
+                    if(options.has("_section_boxes")){if(radius>=50)throw new Exception("TomTom returned restricted road section");radius=50;boxes=sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),radius);}
+                    JSONObject retry=new JSONObject(options.toString()).put("_section_boxes",boxes).put("_section_radius",radius);logDebug("ROAD SECTION TomTom retry leg "+(offset+i)+" boxes="+boxes.length());JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));
                 }
             }
             logDebug("ROAD RESTRICTIONS no detected violation "+provider+" offset="+offset);
