@@ -668,7 +668,23 @@ public class MainActivity extends Activity {
     private volatile long routingGeneration=0;
     private okhttp3.Call routingCall;
     private boolean routingDestroyed=false;
+    private static class FailedLeg extends Exception {
+        final int leg;
+        FailedLeg(int leg,String message){super(message);this.leg=leg;}
+    }
+    private JSONObject explicitShapeRoute;
+    private int explicitShapeLeg=-1;
+    private Button explicitShapeCancel;
+    private void clearExplicitShape(){
+        explicitShapeRoute=null;explicitShapeLeg=-1;
+        if(explicitShapeCancel!=null){rootFrame.removeView(explicitShapeCancel);explicitShapeCancel=null;}
+    }
+    private void clearFailedHighlight(){
+        if(readyStyle!=null){if(readyStyle.getLayer("failed-leg-line")!=null)readyStyle.removeLayer("failed-leg-line");if(readyStyle.getSource("failed-leg-source")!=null)readyStyle.removeSource("failed-leg-source");}
+        if(status!=null)status.setOnClickListener(null);
+    }
     private void cancelRouting(){
+        clearFailedHighlight();clearExplicitShape();
         routingGeneration++;routingHandler.removeCallbacksAndMessages(null);
         synchronized(routingClient){if(routingCall!=null)routingCall.cancel();routingCall=null;}
     }
@@ -683,14 +699,14 @@ public class MainActivity extends Activity {
         status.setText("Calculating route • "+ROUTING_MODES[mode]);
         new Thread(()->{
             String[] providers=mode==0?new String[]{"tomtom"}:mode==1?new String[]{"here"}:mode==2?new String[]{"tomtom","here"}:new String[]{"here","tomtom"};
-            String error="No routing provider available";
+            String error="No routing provider available";int failed=-1;
             for(String provider:providers){
                 try{
                     JSONObject result=calculateOfficeRoute(expected,provider,provider.equals("tomtom")?tt:here,generation,provider.equals("tomtom")?ttOptions:hereOptions);
                     routingHandler.post(()->applyRouting(expected,result,generation));return;
-                }catch(Exception e){error=provider+": "+(e instanceof java.io.IOException?"Network request failed":e.getMessage());}
+                }catch(Exception e){failed=e instanceof FailedLeg?((FailedLeg)e).leg:-1;error=provider+": "+(e instanceof java.io.IOException?"Network request failed":e.getMessage());}
             }
-            final String message=error;routingHandler.post(()->{if(generation==routingGeneration&&deliveryRoute==expected)status.setText("Routing failed • "+message);});
+            final String message=error;final int leg=failed;routingHandler.post(()->{if(generation==routingGeneration&&deliveryRoute==expected)showFailedLeg(expected,leg,message);});
         },"office-routing").start();
     }
     private JSONObject calculateOfficeRoute(JSONObject route,String provider,String key,long generation,JSONObject options)throws Exception{
@@ -710,7 +726,7 @@ public class MainActivity extends Activity {
         for(int i=1;i<routingNodes.size()&&! (activeStops.length()==0);i++){
             if(i==routingNodes.size()-1||routingNodes.get(i).optBoolean("turn_at_delivery")){
                 List<JSONObject> segment=new ArrayList<>(routingNodes.subList(start,i+1));
-                JSONArray part=calculateOfficeSegment(routingRoute,segment,provider,key,generation,options,start);
+                JSONArray part;try{part=calculateOfficeSegment(routingRoute,segment,provider,key,generation,options,start);}catch(FailedLeg e){throw new FailedLeg(indexes.get(e.leg),e.getMessage());}
                 for(int j=0;j<part.length();j++)legs.put(indexes.get(start+j),part.get(j));start=i;
             }
         }
@@ -964,7 +980,7 @@ public class MainActivity extends Activity {
             }else{
                 java.util.Set<Integer> hits=tomtomRestrictedLegs(raw,rules,nodes,route,offset);
                 if(!hits.isEmpty()){
-                    if(options.optBoolean("_retry",false))throw new Exception("Restricted road remains in TomTom route");
+                    if(options.optBoolean("_retry",false))throw new FailedLeg(offset+hits.iterator().next(),"Restricted road remains in TomTom route");
                     for(int i:hits){JSONObject retry=new JSONObject(options.toString()).put("_retry",true).put("highway",true);logDebug("ROAD RESTRICTIONS TomTom retry leg "+(offset+i));JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));}
                 }
             }
@@ -974,7 +990,7 @@ public class MainActivity extends Activity {
                 for(int i=0;i<legs.length();i++){
                     if(sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),25).length()==0)continue;
                     int radius=options.optInt("_section_radius",25);
-                    if(radius>=50)throw new Exception("HERE returned restricted road section");
+                    if(radius>=50)throw new FailedLeg(offset+i,"HERE returned restricted road section");
                     JSONObject retry=new JSONObject(options.toString()).put("_section_radius",50);
                     logDebug("ROAD SECTION HERE retry leg "+(offset+i)+" radius=50");
                     JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));
@@ -994,7 +1010,7 @@ public class MainActivity extends Activity {
                         JSONArray pp=part.getJSONArray("points");for(int k=0;k<pp.length();k++)points.put(pp.get(k));
                         JSONObject sum=part.getJSONObject("summary");meters+=sum.getLong("lengthInMeters");seconds+=sum.getLong("travelTimeInSeconds");
                     }
-                    if(sectionBoxes(rules,points,25).length()>0)throw new Exception("TomTom returned restricted road section");
+                    if(sectionBoxes(rules,points,25).length()>0)throw new FailedLeg(offset+i,"TomTom returned restricted road section");
                     legs.put(i,new JSONObject().put("points",points).put("summary",new JSONObject().put("lengthInMeters",meters).put("travelTimeInSeconds",seconds)));
                 }
             }
@@ -1028,7 +1044,7 @@ public class MainActivity extends Activity {
                 best=leg;bestTime=time;bestDistance=distance;
             }
         }
-        if(best==null)throw new Exception("TomTom: no valid alternative for leg "+(offset+1));
+        if(best==null)throw new FailedLeg(offset,"TomTom: no valid alternative");
         logDebug("ROAD SECTION TomTom selected leg="+offset+" meters="+bestDistance+" seconds="+bestTime);
         return best;
     }
@@ -1343,7 +1359,7 @@ public class MainActivity extends Activity {
         if(moveOriginal!=null)return;
         JSONObject expected=deliveryRoute;if(expected==null)return;
         JSONObject s=expected.optJSONArray("stops").optJSONObject(index);if(s==null)return;
-        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address"};
+        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address","Add shaping point before this delivery","Add shaping point after this delivery"};
         new android.app.AlertDialog.Builder(this).setTitle((index+1)+" — "+s.optString("address")).setItems(options,(d,w)->{
             if(expected!=deliveryRoute)return;
             if(w==0){selectDelivery(index,false);return;}
@@ -1379,6 +1395,13 @@ public class MainActivity extends Activity {
                 draftResume=new Button(this);draftResume.setText("Cancel address correction");FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(draftResume,lp);
                 draftResume.setOnClickListener(v->{relocatingRoute=null;relocatingIndex=-1;selectingKnownAddress=false;cancelDraft();});
                 Toast.makeText(this,"Long press the correct delivery location",Toast.LENGTH_LONG).show();
+            }
+            else if(w==12||w==13){
+                try{List<JSONObject> nodes=shapeNodes(expected,expected.getJSONArray("stops"));int node=index+(expected.optJSONObject("shop")==null?0:1),leg=node;
+                    if(w==12){leg=node-1;while(leg>=0&&!activeNode(nodes.get(leg)))leg--;}
+                    if(!activeNode(nodes.get(node)))throw new Exception("Delivery is deleted");
+                    beginExplicitShape(expected,leg);
+                }catch(Exception e){editError(e);}
             }
             else selectDelivery(index,true);
         }).setNegativeButton("Cancel",null).show();
@@ -1515,7 +1538,63 @@ public class MainActivity extends Activity {
     private List<JSONObject> orderedShapes(JSONObject route,int leg)throws Exception{
         List<JSONObject> list=new ArrayList<>();JSONArray a=shapes(route);for(int i=0;i<a.length();i++){JSONObject s=a.getJSONObject(i);if(s.optInt("leg",-1)==leg)list.add(s);}list.sort((x,y)->Double.compare(x.optDouble("fraction"),y.optDouble("fraction")));return list;
     }
+    private String nodeLabel(JSONObject route,List<JSONObject> nodes,int i){
+        boolean shop=route.optJSONObject("shop")!=null;
+        return shop&&(i==0||i==nodes.size()-1)?"Shop":"#"+(i+(shop?0:1))+" "+nodes.get(i).optString("address");
+    }
+    private String legLabel(JSONObject route,int leg)throws Exception{
+        List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));
+        if(leg<0||leg>=nodes.size()-1||!activeNode(nodes.get(leg)))throw new Exception("No active connection");
+        int to=nextActiveNode(nodes,leg);if(to<0)throw new Exception("No active connection");
+        return nodeLabel(route,nodes,leg)+" → "+nodeLabel(route,nodes,to);
+    }
+    private void showFailedLeg(JSONObject expected,int leg,String message){
+        clearFailedHighlight();status.setText("Routing failed • "+message);
+        if(leg<0)return;
+        try{
+            String label=legLabel(expected,leg);
+            status.setText("Routing failed • "+message+"\n"+label+"\nTap to add shaping point");
+            status.setOnClickListener(v->{if(expected==deliveryRoute)new android.app.AlertDialog.Builder(this).setTitle("Routing failed").setMessage(message+"\n"+label).setNegativeButton("Cancel",null).setPositiveButton("Add shaping point",(d,w)->beginExplicitShape(expected,leg)).show();});
+            if(readyStyle!=null){
+                List<JSONObject> nodes=shapeNodes(expected,expected.getJSONArray("stops"));int to=nextActiveNode(nodes,leg);
+                List<Point> pts=new ArrayList<>();pts.add(checkedPoint(nodes.get(leg).getDouble("lat"),nodes.get(leg).getDouble("lon")));
+                for(JSONObject sh:orderedShapes(expected,leg))pts.add(checkedPoint(sh.getDouble("lat"),sh.getDouble("lon")));
+                pts.add(checkedPoint(nodes.get(to).getDouble("lat"),nodes.get(to).getDouble("lon")));
+                readyStyle.addSource(new GeoJsonSource("failed-leg-source",FeatureCollection.fromFeatures(java.util.Arrays.asList(Feature.fromGeometry(LineString.fromLngLats(pts))))));
+                LineLayer line=new LineLayer("failed-leg-line","failed-leg-source");line.withProperties(PropertyFactory.lineColor(0xFFAA22CC),PropertyFactory.lineWidth(5f),PropertyFactory.lineDasharray(new Float[]{2f,2f}));readyStyle.addLayerBelow(line,"numbered-stops");
+            }
+        }catch(Exception e){logDebug("Failed leg display "+e.getMessage());}
+    }
+    private void beginExplicitShape(JSONObject expected,int leg){
+        if(expected!=deliveryRoute||readyStyle==null||moveOriginal!=null||relocatingRoute!=null||draftOriginal!=null||sectionSelecting||shapeDragRoute!=null)return;
+        try{
+            String label=legLabel(expected,leg);clearExplicitShape();
+            explicitShapeRoute=expected;explicitShapeLeg=leg;
+            explicitShapeCancel=new Button(this);explicitShapeCancel.setText("Cancel shaping point");
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(explicitShapeCancel,lp);
+            explicitShapeCancel.setOnClickListener(v->clearExplicitShape());
+            Toast.makeText(this,"Long press road for "+label,Toast.LENGTH_LONG).show();
+        }catch(Exception e){editError(e);}
+    }
+    private void selectExplicitShape(LatLng point){
+        JSONObject expected=explicitShapeRoute;int leg=explicitShapeLeg;clearExplicitShape();if(expected!=deliveryRoute)return;
+        try{
+            List<JSONObject> existing=orderedShapes(expected,leg);String label=legLabel(expected,leg);
+            String[] positions=new String[existing.size()+1];for(int i=0;i<positions.length;i++)positions[i]=i==0?"Before existing shaping points":i==existing.size()?"After existing shaping points":"After shaping point "+i;
+            if(existing.isEmpty())positions[0]="Add shaping point";
+            new android.app.AlertDialog.Builder(this).setTitle(label).setItems(positions,(d,w)->{
+                if(expected!=deliveryRoute)return;
+                try{JSONObject route=currentForEdit(expected);rememberEdit(route);List<JSONObject> ordered=orderedShapes(route,leg);List<JSONObject> nodes=shapeNodes(route,route.getJSONArray("stops"));
+                    ordered.add(w,new JSONObject().put("leg",leg).put("connection",shapeLegKey(nodes,leg)).put("lat",point.getLatitude()).put("lon",point.getLongitude()));
+                    JSONArray next=new JSONArray(),old=shapes(route);for(int i=0;i<old.length();i++)if(old.getJSONObject(i).optInt("leg",-1)!=leg)next.put(old.get(i));
+                    for(int i=0;i<ordered.size();i++)next.put(ordered.get(i).put("fraction",(i+1.0)/(ordered.size()+1.0)));
+                    route.put("shaping_points",next);saveShapeEdit(route,leg);
+                }catch(Exception e){editError(e);}
+            }).setNegativeButton("Cancel",null).show();
+        }catch(Exception e){editError(e);}
+    }
     private boolean handleMapLongPress(LatLng point){
+        if(explicitShapeRoute!=null){selectExplicitShape(point);return true;}
         if(sectionSelecting){selectSectionPoint(point);return true;}
         if(moveOriginal!=null)return true;
         if(relocatingRoute!=null){
