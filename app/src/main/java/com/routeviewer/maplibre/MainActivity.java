@@ -819,7 +819,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){editError(e);}
     }
     private String diagnosticCoordinate(String value)throws Exception{
-        String[] p=value.trim().split("[,\\\\s]+");if(p.length!=2)throw new Exception("Enter both test coordinates");
+        String[] p=value.trim().split("[,\\s]+");if(p.length!=2)throw new Exception("Enter both test coordinates");
         double lat=Double.parseDouble(p[0]),lon=Double.parseDouble(p[1]);if(!Double.isFinite(lat)||!Double.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)throw new Exception("Invalid coordinates");return lat+","+lon;
     }
     private void runTomTomDiagnostics(String a,String b,String north,String via,String key,JSONObject options,JSONArray rules,JSONArray selected){
