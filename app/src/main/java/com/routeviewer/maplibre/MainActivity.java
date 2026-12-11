@@ -981,14 +981,56 @@ public class MainActivity extends Activity {
                 }
             }
             if(provider.equals("tomtom")&&!sectionIds(rules).isEmpty()){
-                for(int i=0;i<legs.length();i++){int radius=options.optInt("_section_radius",25);JSONArray boxes=sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),radius);if(boxes.length()==0)continue;
-                    if(options.has("_section_boxes")){if(radius>=50)throw new Exception("TomTom returned restricted road section");radius=50;boxes=sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),radius);}
-                    JSONObject retry=new JSONObject(options.toString()).put("_section_boxes",boxes).put("_section_radius",radius);logDebug("ROAD SECTION TomTom retry leg "+(offset+i)+" boxes="+boxes.length());JSONArray part=calculateOfficeSegment(route,new ArrayList<>(nodes.subList(i,i+2)),provider,key,generation,retry,offset+i);legs.put(i,part.getJSONObject(0));
+                for(int i=0;i<legs.length();i++){
+                    if(sectionBoxes(rules,legs.getJSONObject(i).getJSONArray("points"),25).length()==0)continue;
+                    logDebug("ROAD SECTION TomTom alternatives leg "+(offset+i));
+                    List<JSONObject> pair=new ArrayList<>(nodes.subList(i,i+2));
+                    // Alternatives require two endpoints; preserve explicit shaping points by splitting at them.
+                    List<JSONObject> waypoints=new ArrayList<>();waypoints.add(pair.get(0));waypoints.addAll(orderedShapes(route,offset+i));waypoints.add(pair.get(1));
+                    JSONArray points=new JSONArray();long meters=0,seconds=0;
+                    JSONObject cleanRoute=new JSONObject(route.toString()).put("shaping_points",new JSONArray());
+                    for(int j=0;j+1<waypoints.size();j++){
+                        JSONObject part=tomtomSectionAlternative(cleanRoute,new ArrayList<>(waypoints.subList(j,j+2)),key,generation,options,offset+i);
+                        JSONArray pp=part.getJSONArray("points");for(int k=0;k<pp.length();k++)points.put(pp.get(k));
+                        JSONObject sum=part.getJSONObject("summary");meters+=sum.getLong("lengthInMeters");seconds+=sum.getLong("travelTimeInSeconds");
+                    }
+                    if(sectionBoxes(rules,points,25).length()>0)throw new Exception("TomTom returned restricted road section");
+                    legs.put(i,new JSONObject().put("points",points).put("summary",new JSONObject().put("lengthInMeters",meters).put("travelTimeInSeconds",seconds)));
                 }
             }
             logDebug("ROAD RESTRICTIONS no detected violation "+provider+" offset="+offset);
         }
         return legs;
+    }
+    private JSONObject tomtomSectionAlternative(JSONObject route,List<JSONObject> nodes,String key,long generation,JSONObject options,int offset)throws Exception{
+        JSONObject a=nodes.get(0),b=nodes.get(1);
+        String path=a.getDouble("lat")+","+a.getDouble("lon")+":"+b.getDouble("lat")+","+b.getDouble("lon");
+        okhttp3.HttpUrl.Builder url=new okhttp3.HttpUrl.Builder().scheme("https").host("api.tomtom.com").addPathSegment("routing").addPathSegment("1").addPathSegment("calculateRoute").addPathSegment(path).addPathSegment("json").addQueryParameter("key",key).addQueryParameter("computeBestOrder","false").addQueryParameter("instructionsType","coded").addQueryParameter("sectionType","motorway").addQueryParameter("sectionType","importantRoadStretch").addQueryParameter("sectionType","roadShields");
+        applyOfficeOptions(url,"tomtom",options);url.addQueryParameter("maxAlternatives","5");
+        okhttp3.Call call=routingClient.newCall(new okhttp3.Request.Builder().url(url.build()).build());
+        synchronized(routingClient){if(generation!=routingGeneration)throw new Exception("Cancelled");routingCall=call;}
+        JSONArray candidates;
+        try(okhttp3.Response http=call.execute()){
+            if(!http.isSuccessful()||http.body()==null)throw new Exception("TomTom alternatives HTTP "+http.code());
+            candidates=new JSONObject(http.body().string()).getJSONArray("routes");
+        }
+        JSONArray rules=options.getJSONArray("_restrictions");JSONObject best=null;long bestTime=Long.MAX_VALUE,bestDistance=Long.MAX_VALUE;
+        boolean shortest="shortest".equals(options.optString("type"));
+        for(int i=0;i<candidates.length();i++){
+            if(generation!=routingGeneration)throw new Exception("Cancelled");
+            JSONObject raw=candidates.getJSONObject(i);JSONArray legs=raw.getJSONArray("legs");if(legs.length()!=1)continue;
+            JSONObject leg=legs.getJSONObject(0);JSONArray points=leg.getJSONArray("points");JSONObject sum=leg.getJSONObject("summary");
+            boolean violation=points.length()<2||sectionBoxes(rules,points,25).length()>0||!tomtomRestrictedLegs(raw,rules,nodes,route,offset).isEmpty();
+            long time=sum.getLong("travelTimeInSeconds"),distance=sum.getLong("lengthInMeters");
+            logDebug("ROAD SECTION TomTom candidate "+i+" leg="+offset+" violation="+violation+" meters="+distance+" seconds="+time);
+            if(violation)continue;
+            if(best==null||(shortest?(distance<bestDistance||distance==bestDistance&&time<bestTime):(time<bestTime||time==bestTime&&distance<bestDistance))){
+                best=leg;bestTime=time;bestDistance=distance;
+            }
+        }
+        if(best==null)throw new Exception("TomTom: no valid alternative for leg "+(offset+1));
+        logDebug("ROAD SECTION TomTom selected leg="+offset+" meters="+bestDistance+" seconds="+bestTime);
+        return best;
     }
     private synchronized void captureRoadDiagnostics(String provider,JSONObject route,List<JSONObject> nodes,int offset,JSONObject raw){
         try{
