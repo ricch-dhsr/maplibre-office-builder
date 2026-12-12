@@ -1359,7 +1359,7 @@ public class MainActivity extends Activity {
         if(moveOriginal!=null)return;
         JSONObject expected=deliveryRoute;if(expected==null)return;
         JSONObject s=expected.optJSONArray("stops").optJSONObject(index);if(s==null)return;
-        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","Satellite view","Street view","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address","Add shaping point before this delivery","Add shaping point after this delivery"};
+        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","📍 Location View","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address","Add shaping point before this delivery","Add shaping point after this delivery"};
         new android.app.AlertDialog.Builder(this).setTitle((index+1)+" — "+s.optString("address")).setItems(options,(d,w)->{
             if(expected!=deliveryRoute)return;
             if(w==0){selectDelivery(index,false);return;}
@@ -1379,26 +1379,24 @@ public class MainActivity extends Activity {
                     if(b==0)new android.app.AlertDialog.Builder(this).setMessage("Permanently remove this stop from the list?").setNegativeButton("Cancel",null).setPositiveButton("Remove",(x,y)->modifyStop(expected,index,"remove",null,null,0)).show();
                     else modifyStop(expected,index,"delete",null,null,0);
                 }).setNegativeButton("Cancel",null).show();
-            }else if(w==5||w==6){
-                String coord=s.optDouble("lat")+","+s.optDouble("lon");
-                String uri=w==5?"https://www.google.com/maps/@?api=1&map_action=map&center="+coord+"&zoom=19&basemap=satellite":"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint="+coord;
-                try{startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(uri)).setPackage("com.google.android.apps.maps"));}catch(Exception e){editError(e);}
-            }else if(w==8){
+            }else if(w==5){
+                try{LocationViewService.open(this,s.optDouble("lat"),s.optDouble("lon"));}catch(Exception e){editError(e);}
+            }else if(w==7){
                 cancelDraft();selectingKnownAddress=false;selectingAccess=true;relocatingRoute=expected;relocatingIndex=index;
                 draftResume=new Button(this);draftResume.setText("Cancel access selection");FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(draftResume,lp);
                 draftResume.setOnClickListener(v->{relocatingRoute=null;relocatingIndex=-1;selectingAccess=false;cancelDraft();});
                 Toast.makeText(this,"Long press the actual road access point",Toast.LENGTH_LONG).show();
-            }else if(w==9)modifyStop(expected,index,"turn",null,null,0);
-            else if(w==10)modifyStop(expected,index,"reset_routing",null,null,0);
-            else if(w==11){
+            }else if(w==8)modifyStop(expected,index,"turn",null,null,0);
+            else if(w==9)modifyStop(expected,index,"reset_routing",null,null,0);
+            else if(w==10){
                 cancelDraft();selectingAccess=false;selectingKnownAddress=true;relocatingRoute=expected;relocatingIndex=index;
                 draftResume=new Button(this);draftResume.setText("Cancel address correction");FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT);lp.bottomMargin=dp(65);rootFrame.addView(draftResume,lp);
                 draftResume.setOnClickListener(v->{relocatingRoute=null;relocatingIndex=-1;selectingKnownAddress=false;cancelDraft();});
                 Toast.makeText(this,"Long press the correct delivery location",Toast.LENGTH_LONG).show();
             }
-            else if(w==12||w==13){
+            else if(w==11||w==12){
                 try{List<JSONObject> nodes=shapeNodes(expected,expected.getJSONArray("stops"));int node=index+(expected.optJSONObject("shop")==null?0:1),leg=node;
-                    if(w==12){leg=node-1;while(leg>=0&&!activeNode(nodes.get(leg)))leg--;}
+                    if(w==11){leg=node-1;while(leg>=0&&!activeNode(nodes.get(leg)))leg--;}
                     if(!activeNode(nodes.get(node)))throw new Exception("Delivery is deleted");
                     beginExplicitShape(expected,leg);
                 }catch(Exception e){editError(e);}
