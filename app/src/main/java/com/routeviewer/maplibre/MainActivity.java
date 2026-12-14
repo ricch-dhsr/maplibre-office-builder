@@ -344,7 +344,7 @@ public class MainActivity extends Activity {
                 g.setPackage("com.google.android.apps.maps");startActivity(g);mapsPrepared=true;showingGoogle=true;
             }catch(Exception e){logDebug("Google launch "+e);}
         }
-        Runnable go=()->{try{startActivity(osm);showingGoogle=false;}catch(Exception e){logDebug("OsmAnd launch "+e);Toast.makeText(this,"OsmAnd launch failed",Toast.LENGTH_LONG).show();}};
+        Runnable go=()->{try{startActivity(osm);showingGoogle=false;navHandler.postDelayed(()->{if(!navActive)return;try{Intent center=new Intent("net.osmand.osmandapidemo.CENTER_MY_POSITION");center.setPackage("net.osmand.osmandapidemo");sendBroadcast(center);}catch(Exception e){logDebug("OsmAnd center "+e);}},700);}catch(Exception e){logDebug("OsmAnd launch "+e);Toast.makeText(this,"OsmAnd launch failed",Toast.LENGTH_LONG).show();}};
         if(mapsPrepared)navHandler.postDelayed(go,prefs().getInt("nav_delay",250));else go.run();
     }
     private void hideFloating(){
