@@ -1407,7 +1407,7 @@ public class MainActivity extends Activity {
         int index=stop.optInt("original_index",-1);
         if(stop.optBoolean("added")||index<1){Toast.makeText(this,"No original ticket for this stop",Toast.LENGTH_LONG).show();return;}
         if(prefs().getBoolean("ticket_exported_"+route.optString("list_name").trim(),false)){
-            new android.app.AlertDialog.Builder(this).setTitle("Ticket order may have changed").setMessage("This route was exported. Ticket viewing is blocked to avoid showing the wrong picture. Reload the finished route after Tasker completes sorting.").setPositiveButton("OK",null).show();return;
+            new android.app.AlertDialog.Builder(this).setTitle("Ticket order may have changed").setMessage("This route was exported. Ticket viewing is blocked to avoid showing the wrong picture. For this test build, viewing remains disabled for this route name after export.").setPositiveButton("OK",null).show();return;
         }
         String saved=prefs().getString("ticket_tree","");
         if(saved.isEmpty()){new android.app.AlertDialog.Builder(this).setMessage("Select the OO Pics root folder first.").setPositiveButton("Choose folder",(d,w)->pickTicketFolder()).setNegativeButton("Cancel",null).show();return;}
