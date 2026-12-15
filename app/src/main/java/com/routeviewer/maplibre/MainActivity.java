@@ -1390,14 +1390,19 @@ public class MainActivity extends Activity {
     private android.net.Uri ticketChild(android.net.Uri tree,String parent,String name,boolean directory)throws Exception{
         android.net.Uri children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,parent);
         String[] cols={"document_id","_display_name","mime_type"};
+        android.net.Uri match=null;
+        java.util.regex.Pattern picture=java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(name)+"(?:_.*)?\\.(jpg|jpeg|png|webp)",java.util.regex.Pattern.CASE_INSENSITIVE);
         try(android.database.Cursor c=getContentResolver().query(children,cols,null,null,null)){
             if(c!=null)while(c.moveToNext()){
                 String n=c.getString(1),mime=c.getString(2);
                 boolean dir="vnd.android.document/directory".equals(mime);
-                if(dir==directory&&(directory?n.equals(name):n.equalsIgnoreCase(name)||n.toLowerCase(java.util.Locale.ROOT).matches(java.util.regex.Pattern.quote(name)+"\\.(jpg|jpeg|png|webp)")))
-                    return android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0));
+                if(n!=null&&dir==directory&&(directory?n.equals(name):n.equalsIgnoreCase(name)||picture.matcher(n).matches())){
+                    if(match!=null)throw new Exception("Multiple matches for "+name);
+                    match=android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0));
+                }
             }
         }
+        if(match!=null)return match;
         throw new Exception("Not found: "+name);
     }
     private void viewTicket(JSONObject route,JSONObject stop){
