@@ -1191,6 +1191,7 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
+                            prefs().edit().putBoolean("ticket_exported_"+name,true).commit();
                             notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList,addedCount);
                             status.setText("Route saved • "+destination.getName());
                             Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
@@ -1380,13 +1381,73 @@ public class MainActivity extends Activity {
         if(save)try{JSONObject route=currentForEdit(expected);rememberEdit(route);saveEdited(route,edited,0);if(!prefs().getBoolean("routing_auto",true))status.setText("Order saved • dashed links need road routing");}catch(Exception e){editError(e);}
     }
 
+    private static final int TICKET_FOLDER=7819;
+    private void pickTicketFolder(){
+        android.content.Intent i=new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION|android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(i,TICKET_FOLDER);
+    }
+    private android.net.Uri ticketChild(android.net.Uri tree,String parent,String name,boolean directory)throws Exception{
+        android.net.Uri children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,parent);
+        String[] cols={"document_id","_display_name","mime_type"};
+        try(android.database.Cursor c=getContentResolver().query(children,cols,null,null,null)){
+            if(c!=null)while(c.moveToNext()){
+                String n=c.getString(1),mime=c.getString(2);
+                boolean dir="vnd.android.document/directory".equals(mime);
+                if(dir==directory&&(directory?n.equals(name):n.equalsIgnoreCase(name)||n.toLowerCase(java.util.Locale.ROOT).matches(java.util.regex.Pattern.quote(name)+"\\.(jpg|jpeg|png|webp)")))
+                    return android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0));
+            }
+        }
+        throw new Exception("Not found: "+name);
+    }
+    private void viewTicket(JSONObject route,JSONObject stop){
+        String name=route.optString("list_name").trim();
+        if(name.endsWith(".json"))name=name.substring(0,name.length()-5);
+        final String folder=name;
+        int index=stop.optInt("original_index",-1);
+        if(stop.optBoolean("added")||index<1){Toast.makeText(this,"No original ticket for this stop",Toast.LENGTH_LONG).show();return;}
+        if(prefs().getBoolean("ticket_exported_"+route.optString("list_name").trim(),false)){
+            new android.app.AlertDialog.Builder(this).setTitle("Ticket order may have changed").setMessage("This route was exported. Ticket viewing is blocked to avoid showing the wrong picture. Reload the finished route after Tasker completes sorting.").setPositiveButton("OK",null).show();return;
+        }
+        String saved=prefs().getString("ticket_tree","");
+        if(saved.isEmpty()){new android.app.AlertDialog.Builder(this).setMessage("Select the OO Pics root folder first.").setPositiveButton("Choose folder",(d,w)->pickTicketFolder()).setNegativeButton("Cancel",null).show();return;}
+        final String number=String.format(java.util.Locale.US,"%03d",index);
+        new Thread(()->{try{
+            android.net.Uri tree=android.net.Uri.parse(saved);
+            android.net.Uri dir=ticketChild(tree,android.provider.DocumentsContract.getTreeDocumentId(tree),folder,true);
+            android.net.Uri file=ticketChild(tree,android.provider.DocumentsContract.getDocumentId(dir),number,false);
+            Bitmap bitmap;
+            android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();opts.inJustDecodeBounds=true;
+            try(InputStream in=getContentResolver().openInputStream(file)){android.graphics.BitmapFactory.decodeStream(in,null,opts);}
+            opts.inSampleSize=1;while(Math.max(opts.outWidth,opts.outHeight)/opts.inSampleSize>4096)opts.inSampleSize*=2;
+            opts.inJustDecodeBounds=false;
+            try(InputStream in=getContentResolver().openInputStream(file)){bitmap=android.graphics.BitmapFactory.decodeStream(in,null,opts);}
+            if(bitmap==null)throw new Exception("Cannot decode ticket");
+            runOnUiThread(()->{if(!isFinishing()&&deliveryRoute==route)showTicketBitmap(bitmap,stop.optString("address"));else bitmap.recycle();});
+        }catch(Exception e){runOnUiThread(()->new android.app.AlertDialog.Builder(this).setTitle("Ticket unavailable").setMessage(folder+"/"+number+"\n"+e.getMessage()).setPositiveButton("OK",null).show());}},"ticket-read").start();
+    }
+    private void showTicketBitmap(Bitmap bitmap,String address){
+        android.app.Dialog dialog=new android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar);
+        android.widget.LinearLayout panel=new android.widget.LinearLayout(this);panel.setOrientation(1);panel.setBackgroundColor(Color.BLACK);
+        Button close=new Button(this);close.setText("Close — "+address);panel.addView(close);close.setOnClickListener(v->dialog.dismiss());
+        android.widget.ImageView image=new android.widget.ImageView(this);image.setImageBitmap(bitmap);image.setScaleType(android.widget.ImageView.ScaleType.MATRIX);
+        panel.addView(image,new android.widget.LinearLayout.LayoutParams(-1,0,1));
+        android.graphics.Matrix matrix=new android.graphics.Matrix();
+        float[] fit={1},last={0,0};
+        Runnable reset=()->{fit[0]=Math.min((float)image.getWidth()/bitmap.getWidth(),(float)image.getHeight()/bitmap.getHeight());matrix.reset();matrix.postScale(fit[0],fit[0]);matrix.postTranslate((image.getWidth()-bitmap.getWidth()*fit[0])/2,(image.getHeight()-bitmap.getHeight()*fit[0])/2);image.setImageMatrix(matrix);};
+        android.view.ScaleGestureDetector scale=new android.view.ScaleGestureDetector(this,new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener(){public boolean onScale(android.view.ScaleGestureDetector d){float[] values=new float[9];matrix.getValues(values);float current=values[0];float target=Math.max(fit[0],Math.min(fit[0]*8,current*d.getScaleFactor()));matrix.postScale(target/current,target/current,d.getFocusX(),d.getFocusY());image.setImageMatrix(matrix);return true;}});
+        android.view.GestureDetector gestures=new android.view.GestureDetector(this,new android.view.GestureDetector.SimpleOnGestureListener(){public boolean onDown(android.view.MotionEvent e){return true;}public boolean onDoubleTap(android.view.MotionEvent e){float[] values=new float[9];matrix.getValues(values);if(values[0]>fit[0]*1.1f)reset.run();else{matrix.postScale(2.5f,2.5f,e.getX(),e.getY());image.setImageMatrix(matrix);}return true;}});
+        image.setOnTouchListener((v,e)->{scale.onTouchEvent(e);gestures.onTouchEvent(e);int action=e.getActionMasked();if(action==android.view.MotionEvent.ACTION_MOVE&&e.getPointerCount()==1&&!scale.isInProgress()){matrix.postTranslate(e.getX()-last[0],e.getY()-last[1]);image.setImageMatrix(matrix);}if(action==android.view.MotionEvent.ACTION_POINTER_UP){int p=e.getActionIndex()==0?1:0;last[0]=e.getX(p);last[1]=e.getY(p);}else{last[0]=e.getX();last[1]=e.getY();}return true;});
+        dialog.setContentView(panel);dialog.setOnDismissListener(d->{image.setImageDrawable(null);bitmap.recycle();});dialog.show();image.post(reset);
+    }
     private void deliveryOptions(int index){
         if(moveOriginal!=null)return;
         JSONObject expected=deliveryRoute;if(expected==null)return;
         JSONObject s=expected.optJSONArray("stops").optJSONObject(index);if(s==null)return;
-        String[] options={"Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","📍 Location View","View in OsmAnd","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address","Add shaping point before this delivery","Add shaping point after this delivery"};
+        String[] options={"View Ticket","Select delivery","Edit address","Change marker location","Move delivery in list",s.optBoolean("deleted")?"Restore delivery":"Remove delivery","📍 Location View","View in OsmAnd","Tasker options","Set road access point",s.optBoolean("turn_at_delivery")?"Disable turnaround at delivery":"Turn around at delivery","Reset routing options","Update Known Good Address","Add shaping point before this delivery","Add shaping point after this delivery"};
         new android.app.AlertDialog.Builder(this).setTitle((index+1)+" — "+s.optString("address")).setItems(options,(d,w)->{
             if(expected!=deliveryRoute)return;
+            if(w==0){viewTicket(expected,s);return;} w--;
             if(w==6){viewInOsmAnd(s);return;}
             if(w>6)w--;
             if(w==0){selectDelivery(index,false);return;}
@@ -1869,6 +1930,7 @@ public class MainActivity extends Activity {
         gpsSwitch.setText("Live truck location");gpsSwitch.setTextColor(Color.WHITE);gpsSwitch.setPadding(dp(12),dp(8),dp(12),dp(8));gpsSwitch.setMinHeight(dp(48));gpsSwitch.setChecked(truckGpsEnabled());
         // Office: GPS control omitted.
         gpsSwitch.setOnCheckedChangeListener((button,checked)->applyTruckGpsSetting(checked));
+        Button tickets=new Button(this);tickets.setText("Ticket picture folder");maintenance.addView(tickets);tickets.setOnClickListener(v->pickTicketFolder());
         Button routing=new Button(this);routing.setText("Routing Settings");maintenance.addView(routing);routing.setOnClickListener(v->showRoutingSettings());
         Button display=new Button(this);display.setText("Display settings");maintenance.addView(display);display.setOnClickListener(v->showMarkerSettings());
         Button appearance=new Button(this);appearance.setText("Map Appearance");maintenance.addView(appearance);appearance.setOnClickListener(v->showMapAppearance());
@@ -3150,6 +3212,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request,int result,android.content.Intent data){
         super.onActivityResult(request,result,data);
+        if(request==TICKET_FOLDER){if(result==RESULT_OK&&data!=null&&data.getData()!=null){try{getContentResolver().takePersistableUriPermission(data.getData(),android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);prefs().edit().putString("ticket_tree",data.getData().toString()).apply();Toast.makeText(this,"Ticket folder saved",Toast.LENGTH_SHORT).show();}catch(Exception e){editError(e);}}return;}
         if(request!=IMPORT_ROUTE || result!=RESULT_OK || data==null || data.getData()==null) return;
         try(InputStream in=getContentResolver().openInputStream(data.getData());
             ByteArrayOutputStream out=new ByteArrayOutputStream()){
