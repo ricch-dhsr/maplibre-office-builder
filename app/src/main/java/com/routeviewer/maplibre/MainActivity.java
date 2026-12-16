@@ -1191,7 +1191,7 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
-                            prefs().edit().putBoolean("ticket_exported_"+name,true).commit();
+                            if(!prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).commit())throw new Exception("Cannot save pending ticket order");
                             notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList,addedCount);
                             status.setText("Route saved • "+destination.getName());
                             Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
@@ -1412,10 +1412,17 @@ public class MainActivity extends Activity {
         int index=stop.optInt("original_index",-1);
         if(stop.optBoolean("added")||index<1){Toast.makeText(this,"No original ticket for this stop",Toast.LENGTH_LONG).show();return;}
         if(prefs().getBoolean("ticket_exported_"+route.optString("list_name").trim(),false)){
-            new android.app.AlertDialog.Builder(this).setTitle("Ticket order may have changed").setMessage("This route was exported. Ticket viewing is blocked to avoid showing the wrong picture. For this test build, viewing remains disabled for this route name after export.").setPositiveButton("OK",null).show();return;
+            new android.app.AlertDialog.Builder(this).setTitle("Ticket order may have changed").setMessage("This route was exported. Ticket viewing is blocked to avoid showing the wrong picture. Waiting for Tasker to confirm picture sorting. Export again if confirmation was missed.").setPositiveButton("OK",null).show();return;
         }
         String saved=prefs().getString("ticket_tree","");
         if(saved.isEmpty()){new android.app.AlertDialog.Builder(this).setMessage("Select the OO Pics root folder first.").setPositiveButton("Choose folder",(d,w)->pickTicketFolder()).setNegativeButton("Cancel",null).show();return;}
+        String mapped=prefs().getString("ticket_order_"+route.optString("list_name").trim(),"");
+        if(!mapped.isEmpty()){
+            String[] entries=mapped.split(",",-1);int position=-1;
+            for(int j=0;j<entries.length;j++)if(entries[j].equals(Integer.toString(index)))position=j+1;
+            if(position<1){Toast.makeText(this,"Ticket index not in confirmed order",Toast.LENGTH_LONG).show();return;}
+            index=position;
+        }
         final String number=String.format(java.util.Locale.US,"%03d",index);
         new Thread(()->{try{
             android.net.Uri tree=android.net.Uri.parse(saved);
