@@ -11,6 +11,7 @@
    <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
    <intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="text/plain"/></intent-filter>
   </activity>
+ <receiver android:name=".PicturesSortedReceiver" android:exported="true"><intent-filter><action android:name="com.routebuilder.office.PICTURES_SORTED"/></intent-filter></receiver>
  <receiver android:name=".RouteInstaller" android:exported="true"/>
  <service android:name=".NavigationStopListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"><intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter></service>
  <service android:name=".LocationViewService" android:label="Location View" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter><meta-data android:name="android.accessibilityservice" android:resource="@xml/location_view_accessibility"/></service>
