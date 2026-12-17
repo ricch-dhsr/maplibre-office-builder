@@ -1192,8 +1192,8 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
-                            boolean pictureSync=!skipPictures;
-                            if(pictureSync){try{pictureSync=prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).putString("ticket_pending_addresses_"+name,addressList).commit();}catch(Exception ignored){pictureSync=false;}}
+                            boolean pictureSync=true;
+                            {try{pictureSync=prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).putString("ticket_pending_addresses_"+name,addressList).commit();}catch(Exception ignored){pictureSync=false;}}
                             if(!pictureSync){expected.put("ticket_sync_disabled",true);finished.put("ticket_sync_disabled",true);}
                             notifyOfficeFinished(finished,destination,true,"none",pictureSync?newOrder:"",addressList,addedCount);
                             status.setText("Route saved • "+destination.getName());
@@ -1215,6 +1215,7 @@ public class MainActivity extends Activity {
         intent.putExtra("success",Boolean.toString(success));intent.putExtra("error",error);
         intent.putExtra("route_file",file==null?"":file.getAbsolutePath());
         intent.putExtra("skip_picture_sort",Boolean.toString(route.optBoolean("ticket_sync_disabled")));
+        intent.putExtra("recover_picture_sort",Boolean.toString(success&&route.optBoolean("ticket_sync_disabled")&&!newOrder.isEmpty()));
         intent.putExtra("new_order",newOrder);intent.putExtra("address_list",addressList);
         if(success&&addedCount>0)intent.putExtra("added",Integer.toString(addedCount));
         for(String key:new String[]{"list_name","route","date","provider"})intent.putExtra(key,route.optString(key,""));
