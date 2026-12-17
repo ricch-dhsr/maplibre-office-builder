@@ -1409,44 +1409,82 @@ public class MainActivity extends Activity {
         if(match!=null)return match;
         throw new Exception("Not found: "+name);
     }
-    private void viewTicket(JSONObject route,JSONObject stop){
-        if(route.optBoolean("ticket_sync_disabled")){new android.app.AlertDialog.Builder(this).setTitle("Ticket viewing unavailable").setMessage("Picture order could not be verified. Route editing and saving remain available.").setPositiveButton("OK",null).show();return;}
-        String name=route.optString("list_name").trim();
-        if(name.endsWith(".json"))name=name.substring(0,name.length()-5);
-        final String folder=name;
-        int index=stop.optInt("original_index",-1);
-        if(stop.optBoolean("added")||index<1){Toast.makeText(this,"No original ticket for this stop",Toast.LENGTH_LONG).show();return;}
-        if(prefs().getBoolean("ticket_exported_"+route.optString("list_name").trim(),false)){
-            new android.app.AlertDialog.Builder(this).setTitle("Ticket order may have changed").setMessage("This route was exported. Ticket viewing is blocked to avoid showing the wrong picture. Waiting for Tasker to confirm picture sorting. Export again if confirmation was missed.").setPositiveButton("OK",null).show();return;
+    private static String ticketAddressKey(String value){
+        String v=value.toLowerCase(java.util.Locale.US).replaceAll("[^a-z0-9 ]"," ").replaceAll("\\s+"," ").trim();
+        v=v.replaceFirst(" (?:ma|massachusetts)(?: \\d{5}(?: \\d{4})?)?$","").replaceFirst(" \\d{5}(?: \\d{4})?$","");
+        String[][] words={{"st","street"},{"rd","road"},{"ave","avenue"},{"ln","lane"},{"dr","drive"},{"ct","court"},{"hwy","highway"},{"pl","place"},{"ter","terrace"},{"blvd","boulevard"}};
+        for(String[] w:words)v=v.replaceAll("\\b"+w[0]+"\\b",w[1]);
+        return v.trim();
+    }
+    private static class TicketCandidate{
+        final android.net.Uri uri;final String name,key;final int number;
+        TicketCandidate(android.net.Uri u,String n){uri=u;name=n;
+            java.util.regex.Matcher m=java.util.regex.Pattern.compile("^(\\d+)(?:_(.*))?\\.(?:jpg|jpeg|png|webp)$",java.util.regex.Pattern.CASE_INSENSITIVE).matcher(n);
+            int num=-1;String k="";if(m.matches()){try{num=Integer.parseInt(m.group(1));}catch(Exception ignored){}if(m.group(2)!=null)k=ticketAddressKey(m.group(2));}number=num;key=k;
         }
+    }
+    private void viewTicket(JSONObject route,JSONObject stop){
+        String name=route.optString("list_name").trim();
+        final String folder=name.endsWith(".json")?name.substring(0,name.length()-5):name;
         String saved=prefs().getString("ticket_tree","");
         if(saved.isEmpty()){new android.app.AlertDialog.Builder(this).setMessage("Select the OO Pics root folder first.").setPositiveButton("Choose folder",(d,w)->pickTicketFolder()).setNegativeButton("Cancel",null).show();return;}
-        String mapped=prefs().getString("ticket_order_"+route.optString("list_name").trim(),"");
-        if(!mapped.isEmpty()){
+        int index=stop.optInt("original_index",-1);
+        boolean trusted=!route.optBoolean("ticket_sync_disabled")&&!prefs().getBoolean("ticket_exported_"+name,false)&&!stop.optBoolean("added")&&index>0;
+        String mapped=prefs().getString("ticket_order_"+name,"");
+        if(trusted&&!mapped.isEmpty()){
             String[] entries=mapped.split(",",-1);int position=-1;
             for(int j=0;j<entries.length;j++)if(entries[j].equals(Integer.toString(index)))position=j+1;
-            if(position<1){Toast.makeText(this,"Ticket index not in confirmed order",Toast.LENGTH_LONG).show();return;}
-            index=position;
+            if(position<1)trusted=false;else index=position;
         }
-        final String number=String.format(java.util.Locale.US,"%03d",index);
+        final int preferred=index;final boolean confirmed=trusted;
+        final String key=ticketAddressKey(stop.optString("address"));
         new Thread(()->{try{
             android.net.Uri tree=android.net.Uri.parse(saved);
             android.net.Uri dir=ticketChild(tree,android.provider.DocumentsContract.getTreeDocumentId(tree),folder,true);
-            android.net.Uri file=ticketChild(tree,android.provider.DocumentsContract.getDocumentId(dir),number,false);
+            android.net.Uri children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,android.provider.DocumentsContract.getDocumentId(dir));
+            java.util.ArrayList<TicketCandidate> files=new java.util.ArrayList<>();
+            try(android.database.Cursor c=getContentResolver().query(children,new String[]{"document_id","_display_name","mime_type"},null,null,null)){
+                if(c!=null)while(c.moveToNext()){
+                    String n=c.getString(1);if(n!=null&&n.matches("(?i).*\\.(jpg|jpeg|png|webp)$")&&!"vnd.android.document/directory".equals(c.getString(2)))files.add(new TicketCandidate(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0)),n));
+                }
+            }
+            files.sort((a,b)->{int cmp=Integer.compare(a.number,b.number);return cmp!=0?cmp:a.name.compareToIgnoreCase(b.name);});
+            if(files.isEmpty())throw new Exception("No ticket pictures found");
+            int byNumber=-1,byAddress=-1,numberCount=0,addressCount=0,routeCount=0;
+            for(int i=0;i<files.size();i++){TicketCandidate f=files.get(i);if(preferred>0&&f.number==preferred){byNumber=i;numberCount++;}if(!key.isEmpty()&&key.equals(f.key)){byAddress=i;addressCount++;}}
+            JSONArray stops=route.getJSONArray("stops");for(int i=0;i<stops.length();i++)if(key.equals(ticketAddressKey(stops.getJSONObject(i).optString("address"))))routeCount++;
+            final boolean unique=addressCount==1&&routeCount==1;
+            boolean verified=confirmed&&numberCount==1;
+            int selected=verified?byNumber:unique?byAddress:numberCount==1?byNumber:0;
+            if(!verified&&unique)verified=true;
+            final int initial=selected;final boolean initialVerified=verified;
+            runOnUiThread(()->{if(!isFinishing()&&deliveryRoute==route)openTicketCandidate(route,stop,files,initial,initialVerified);});
+        }catch(Exception e){runOnUiThread(()->{if(!isFinishing()&&deliveryRoute==route)new android.app.AlertDialog.Builder(this).setTitle("Ticket unavailable").setMessage(folder+"\n"+e.getMessage()).setPositiveButton("OK",null).show();});}},"ticket-scan").start();
+    }
+    private void openTicketCandidate(JSONObject route,JSONObject stop,java.util.ArrayList<TicketCandidate> files,int position,boolean verified){
+        TicketCandidate candidate=files.get(position);
+        new Thread(()->{try{
             Bitmap bitmap;
             android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();opts.inJustDecodeBounds=true;
-            try(InputStream in=getContentResolver().openInputStream(file)){android.graphics.BitmapFactory.decodeStream(in,null,opts);}
+            try(InputStream in=getContentResolver().openInputStream(candidate.uri)){android.graphics.BitmapFactory.decodeStream(in,null,opts);}
             opts.inSampleSize=1;while(Math.max(opts.outWidth,opts.outHeight)/opts.inSampleSize>4096)opts.inSampleSize*=2;
             opts.inJustDecodeBounds=false;
-            try(InputStream in=getContentResolver().openInputStream(file)){bitmap=android.graphics.BitmapFactory.decodeStream(in,null,opts);}
+            try(InputStream in=getContentResolver().openInputStream(candidate.uri)){bitmap=android.graphics.BitmapFactory.decodeStream(in,null,opts);}
             if(bitmap==null)throw new Exception("Cannot decode ticket");
-            runOnUiThread(()->{if(!isFinishing()&&deliveryRoute==route)showTicketBitmap(bitmap,stop.optString("address"));else bitmap.recycle();});
-        }catch(Exception e){runOnUiThread(()->new android.app.AlertDialog.Builder(this).setTitle("Ticket unavailable").setMessage(folder+"/"+number+"\n"+e.getMessage()).setPositiveButton("OK",null).show());}},"ticket-read").start();
+            runOnUiThread(()->{if(!isFinishing()&&deliveryRoute==route)showTicketBitmap(bitmap,stop.optString("address"),candidate.name,verified,position>0?()->openTicketCandidate(route,stop,files,position-1,false):null,position+1<files.size()?()->openTicketCandidate(route,stop,files,position+1,false):null);else bitmap.recycle();});
+        }catch(Exception e){runOnUiThread(()->{if(!isFinishing()&&deliveryRoute==route)new android.app.AlertDialog.Builder(this).setTitle("Ticket unavailable").setMessage(candidate.name+"\n"+e.getMessage()).setPositiveButton("OK",null).show();});}},"ticket-read").start();
     }
-    private void showTicketBitmap(Bitmap bitmap,String address){
+    private void showTicketBitmap(Bitmap bitmap,String address,String filename,boolean verified,Runnable previous,Runnable next){
         android.app.Dialog dialog=new android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar);
         android.widget.LinearLayout panel=new android.widget.LinearLayout(this);panel.setOrientation(1);panel.setBackgroundColor(Color.BLACK);
         Button close=new Button(this);close.setText("Close — "+address);panel.addView(close);close.setOnClickListener(v->dialog.dismiss());
+        if(!verified){
+            android.widget.TextView warning=new android.widget.TextView(this);warning.setText("WARNING — UNVERIFIED TICKET\nThis picture may belong to another delivery. Verify the address on the ticket.");warning.setTextColor(Color.BLACK);warning.setBackgroundColor(0xffffd166);warning.setPadding(dp(12),dp(8),dp(12),dp(8));panel.addView(warning);
+            android.widget.TextView fileLabel=new android.widget.TextView(this);fileLabel.setText(filename);fileLabel.setTextColor(Color.WHITE);panel.addView(fileLabel);
+            android.widget.LinearLayout controls=new android.widget.LinearLayout(this);
+            Button prev=new Button(this);prev.setText("Previous picture");prev.setEnabled(previous!=null);prev.setOnClickListener(v->{dialog.dismiss();if(previous!=null)previous.run();});controls.addView(prev,new android.widget.LinearLayout.LayoutParams(0,-2,1));
+            Button nxt=new Button(this);nxt.setText("Next picture");nxt.setEnabled(next!=null);nxt.setOnClickListener(v->{dialog.dismiss();if(next!=null)next.run();});controls.addView(nxt,new android.widget.LinearLayout.LayoutParams(0,-2,1));panel.addView(controls);
+        }
         android.widget.ImageView image=new android.widget.ImageView(this);image.setImageBitmap(bitmap);image.setScaleType(android.widget.ImageView.ScaleType.MATRIX);
         panel.addView(image,new android.widget.LinearLayout.LayoutParams(-1,0,1));
         android.graphics.Matrix matrix=new android.graphics.Matrix();
