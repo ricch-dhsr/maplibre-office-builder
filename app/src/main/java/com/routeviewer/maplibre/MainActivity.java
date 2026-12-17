@@ -1151,6 +1151,7 @@ public class MainActivity extends Activity {
             }
             if(ticketCount!=count)throw new Exception("Original ticket count changed; load original route again");
             final int addedCount=old.length()-ticketCount;
+            final boolean skipPictures=route.optBoolean("ticket_sync_disabled");
             final String newOrder=order.toString(),addressList=addresses.toString();
             if(addressList.getBytes(StandardCharsets.UTF_8).length>128*1024)throw new Exception("Address list too large");
             final boolean recalculate=enabledRestrictions().length()>0||!completeGeometry(route.getJSONArray("legs"))||status.getText().toString().startsWith("Calculating route")||status.getText().toString().startsWith("Routing failed");
@@ -1191,8 +1192,10 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
-                            if(!prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).putString("ticket_pending_addresses_"+name,addressList).commit())throw new Exception("Cannot save pending ticket order");
-                            notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList,addedCount);
+                            boolean pictureSync=!skipPictures;
+                            if(pictureSync){try{pictureSync=prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).putString("ticket_pending_addresses_"+name,addressList).commit();}catch(Exception ignored){pictureSync=false;}}
+                            if(!pictureSync){expected.put("ticket_sync_disabled",true);finished.put("ticket_sync_disabled",true);}
+                            notifyOfficeFinished(finished,destination,true,"none",pictureSync?newOrder:"",addressList,addedCount);
                             status.setText("Route saved • "+destination.getName());
                             Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
                         }catch(Exception e){officeFinishError(expected,destination,e);}
@@ -1211,6 +1214,7 @@ public class MainActivity extends Activity {
         android.content.Intent intent=new android.content.Intent("com.routebuilder.office.ROUTE_FINISHED").setPackage("net.dinglisch.android.taskerm");
         intent.putExtra("success",Boolean.toString(success));intent.putExtra("error",error);
         intent.putExtra("route_file",file==null?"":file.getAbsolutePath());
+        intent.putExtra("skip_picture_sort",Boolean.toString(route.optBoolean("ticket_sync_disabled")));
         intent.putExtra("new_order",newOrder);intent.putExtra("address_list",addressList);
         if(success&&addedCount>0)intent.putExtra("added",Integer.toString(addedCount));
         for(String key:new String[]{"list_name","route","date","provider"})intent.putExtra(key,route.optString(key,""));
@@ -1406,6 +1410,7 @@ public class MainActivity extends Activity {
         throw new Exception("Not found: "+name);
     }
     private void viewTicket(JSONObject route,JSONObject stop){
+        if(route.optBoolean("ticket_sync_disabled")){new android.app.AlertDialog.Builder(this).setTitle("Ticket viewing unavailable").setMessage("Picture order could not be verified. Route editing and saving remain available.").setPositiveButton("OK",null).show();return;}
         String name=route.optString("list_name").trim();
         if(name.endsWith(".json"))name=name.substring(0,name.length()-5);
         final String folder=name;
