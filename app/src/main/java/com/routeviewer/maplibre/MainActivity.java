@@ -1191,7 +1191,7 @@ public class MainActivity extends Activity {
                                     android.system.Os.rename(temp.getAbsolutePath(),destination.getAbsolutePath());
                                 }finally{if(temp.exists())temp.delete();}
                             }
-                            if(!prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).commit())throw new Exception("Cannot save pending ticket order");
+                            if(!prefs().edit().putBoolean("ticket_exported_"+name,true).putString("ticket_pending_"+name,newOrder).putString("ticket_pending_addresses_"+name,addressList).commit())throw new Exception("Cannot save pending ticket order");
                             notifyOfficeFinished(finished,destination,true,"none",newOrder,addressList,addedCount);
                             status.setText("Route saved • "+destination.getName());
                             Toast.makeText(this,"Finished route saved",Toast.LENGTH_LONG).show();
@@ -3104,7 +3104,7 @@ public class MainActivity extends Activity {
     }
     private void installRoute(String raw) throws Exception {
         JSONObject route=RouteInstaller.validate(raw);
-        RouteInstaller.assignOriginalIndexes(route);
+        RouteInstaller.assignOriginalIndexes(this,route);
         raw=route.toString();
         String slot=route.getString("route");
         android.util.AtomicFile file=new android.util.AtomicFile(new java.io.File(getFilesDir(),"route_"+slot+".json"));
