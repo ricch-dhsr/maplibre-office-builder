@@ -37,6 +37,7 @@ public class RouteInstaller extends BroadcastReceiver {
  String name=route.optString("list_name").trim();
  String cls=MainActivity.class.getName(),prefix=c.getPackageName()+".";
  SharedPreferences p=c.getSharedPreferences(cls.startsWith(prefix)?cls.substring(prefix.length()):cls,Context.MODE_PRIVATE);
+ try{
  if(p.getBoolean("ticket_exported_"+name,false))throw new Exception("Picture sorting not confirmed for this route");
  String order=p.getString("ticket_order_"+name,"");
  if(!order.isEmpty()){
@@ -48,6 +49,7 @@ public class RouteInstaller extends BroadcastReceiver {
   for(int i=0;i<ids.length;i++)stops.getJSONObject(i).put("original_index",Integer.parseInt(ids[i]));
   return;
  }
+ }catch(Exception e){route.put("ticket_sync_disabled",true);android.util.Log.w("OfficeTickets","Route loaded without ticket synchronization",e);}
  route.put("original_stop_count",stops.length());
  for(int i=0;i<stops.length();i++)stops.getJSONObject(i).put("original_index",i+1);
  }
