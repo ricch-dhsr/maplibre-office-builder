@@ -45,6 +45,8 @@ public class RouteInstaller extends BroadcastReceiver {
   String[] ids=order.split(",",-1),names=addresses.split("\n",-1);
   if(addresses.isEmpty()||ids.length!=stops.length()||names.length!=stops.length())throw new Exception("Cannot verify imported ticket order; use a fresh route for this test");
   for(int i=0;i<stops.length();i++)if(!names[i].equals(stops.getJSONObject(i).getString("address")))throw new Exception("Imported address order differs from confirmed ticket order at "+(i+1));
+  boolean[] seen=new boolean[ids.length];for(String id:ids){int n=Integer.parseInt(id);if(n<1||n>ids.length||seen[n-1])throw new Exception("Invalid confirmed picture mapping");seen[n-1]=true;}
+  route.remove("ticket_sync_disabled");
   route.put("original_stop_count",ids.length);
   for(int i=0;i<ids.length;i++)stops.getJSONObject(i).put("original_index",Integer.parseInt(ids[i]));
   return;
