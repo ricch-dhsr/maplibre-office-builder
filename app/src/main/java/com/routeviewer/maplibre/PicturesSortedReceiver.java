@@ -19,7 +19,7 @@ public class PicturesSortedReceiver extends BroadcastReceiver {
   if(!order.equals(pending)){report(context,"Ticket order mismatch: expected "+pending+" received "+order);return;}
   String[] parts=order.split(",",-1);boolean[] seen=new boolean[parts.length];
   try{for(String part:parts){int n=Integer.parseInt(part);if(n<1||n>parts.length||seen[n-1]||!part.equals(Integer.toString(n))){report(context,"Invalid ticket order: "+order);return;}seen[n-1]=true;}}catch(NumberFormatException e){report(context,"Invalid ticket order: "+order);return;}
-  if(p.edit().putString("ticket_order_"+name,order).remove("ticket_pending_"+name).putBoolean("ticket_exported_"+name,false).commit())
+  if(p.edit().putString("ticket_order_"+name,order).putString("ticket_addresses_"+name,p.getString("ticket_pending_addresses_"+name,"")).remove("ticket_pending_addresses_"+name).remove("ticket_pending_"+name).putBoolean("ticket_exported_"+name,false).commit())
    report(context,"Ticket order confirmed: "+name);else report(context,"Ticket order save failed");
  }
 }
