@@ -2,7 +2,7 @@ name: Build MapLibre Office Builder (persistent signing)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, office-production-location-v0143]
     paths:
       - 'app/**'
       - '*.gradle'
@@ -20,6 +20,11 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: ''
+      - name: Test production address identity
+        run: |
+          mkdir -p /tmp/office-identity-test
+          javac -d /tmp/office-identity-test app/src/main/java/com/routeviewer/maplibre/OfficeKnownGoodIdentity.java tests/office/IdentityTest.java
+          java -cp /tmp/office-identity-test com.routeviewer.maplibre.IdentityTest
       - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

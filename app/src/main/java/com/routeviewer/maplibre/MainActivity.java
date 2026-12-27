@@ -571,77 +571,87 @@ public class MainActivity extends Activity {
         }
         return count;
     }
-    private java.io.File knownAddressFile(){
-        return new java.io.File(Environment.getExternalStorageDirectory(),"Oil address/Notes/known_good_addresses.txt");
+    // Keep the original map selection and optional current-route move, but update only the live SQLite store.
+    private String knownAddressText(String raw){
+        int bullet=raw.indexOf("•");
+        return (bullet>=0?raw.substring(0,bullet):raw).trim();
     }
-    private String knownAddressKey(String value){
-        String clean=value.trim();int bullet=clean.indexOf("•");
-        if(bullet>=0)clean=clean.substring(0,bullet).trim();
-        return clean.toLowerCase().replace(","," ").replace(";"," ").replaceAll("\\s+"," ").trim();
-    }
-    private String knownAddressCoords(double lat,double lon){
-        return (Math.round(lat*100000.0)/100000.0)+","+(Math.round(lon*100000.0)/100000.0);
+    private String locationText(double lat,double lon){return String.format(Locale.US,"%.7f, %.7f",lat,lon);}
+    private void routeOnlyKnownAddress(JSONObject expected,int index,String address,LatLng point,String reason){
+        new android.app.AlertDialog.Builder(this).setTitle("Current route only")
+            .setMessage(address+"\n\n"+reason+"\n\nNo production database changes will be made. Move the current marker only?\n"+locationText(point.getLatitude(),point.getLongitude()))
+            .setNegativeButton("Cancel",null).setPositiveButton("Move marker",(d,w)->modifyStop(expected,index,"location",null,point,0)).show();
     }
     private void confirmKnownAddress(JSONObject expected,int index,LatLng point){
         try{
             JSONObject stop=currentForEdit(expected).getJSONArray("stops").getJSONObject(index);
-            if(!validRoadAccess(point.getLatitude(),point.getLongitude()))throw new Exception("Invalid coordinates");
-            String address=stop.getString("address"),key=knownAddressKey(address);
-            String coords=knownAddressCoords(point.getLatitude(),point.getLongitude());
-            String[] pair=coords.split(",");
-            LatLng rounded=new LatLng(Double.parseDouble(pair[0]),Double.parseDouble(pair[1]));
-            java.io.File file=knownAddressFile();
-            if(!accessStorageGranted())throw new Exception("Storage permission required to update known addresses");
-            String previous=null;
-            if(!stop.optBoolean("added")&&!key.isEmpty()&&file.isFile()){
-                for(String line:java.nio.file.Files.readAllLines(file.toPath(),StandardCharsets.UTF_8)){
-                    String[] fields=line.split("¥",-1);
-                    if(fields.length==3&&fields[0].trim().equals(key))previous=fields[1];
-                }
+            ProductionLocationStore.validateCoordinates(point.getLatitude(),point.getLongitude());
+            String address=knownAddressText(stop.getString("address"));
+            if(stop.optBoolean("added")||address.isEmpty()){
+                routeOnlyKnownAddress(expected,index,address,point,"This stop was added to the route or has no ticket address.");return;
             }
-            if(previous==null){
-                new android.app.AlertDialog.Builder(this).setTitle("Current route only").setMessage(address+"\n\nNo eligible exact match in the known-good address database. Move the current marker only?\n\n"+coords).setNegativeButton("Cancel",null).setPositiveButton("Move marker",(d,w)->modifyStop(expected,index,"location",null,rounded,0)).show();return;
-            }
-            android.widget.CheckBox move=new android.widget.CheckBox(this);move.setText("Update current delivery marker");move.setChecked(true);
-            new android.app.AlertDialog.Builder(this).setTitle("Update Known Good Address").setMessage(address+"\n\nSaved: "+previous+"\nNew: "+coords+"\n\nPermanent correction for future deliveries. Route undo does not undo this database change.").setView(move).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{
+            if(!accessStorageGranted())throw new Exception("Storage permission required to access the live production database. Grant Files permission and retry.");
+            android.app.ProgressDialog wait=android.app.ProgressDialog.show(this,"Known-good database","Finding the exact production address…",true,false);
+            new Thread(()->{
                 try{
-                    if(expected!=deliveryRoute)throw new Exception("Route changed; reopen delivery options");
-                    currentForEdit(expected);
-                    updateKnownAddress(key,coords);
-                    Toast.makeText(this,"Known-good address updated",Toast.LENGTH_LONG).show();
-                    if(move.isChecked())modifyStop(expected,index,"location",null,rounded,0);
-                }catch(Exception e){editError(e);}
-            }).show();
-        }catch(Exception e){editError(e);}
+                    ProductionLocationStore.Match match=ProductionLocationStore.find(address);
+                    runOnUiThread(()->{
+                        wait.dismiss();if(isFinishing()||isDestroyed())return;
+                        if(expected!=deliveryRoute){editError(new Exception("Route changed; reopen delivery options"));return;}
+                        try{
+                            currentForEdit(expected);
+                            if(match.entry==null){routeOnlyKnownAddress(expected,index,address,point,match.reason);return;}
+                            ProductionLocationStore.Entry e=match.entry;
+                            android.widget.CheckBox move=new android.widget.CheckBox(this);move.setText("Update current delivery marker");move.setChecked(true);
+                            String message="Ticket: "+address+"\nKnown good #"+e.id+": "+e.address+"\nAliases: "+e.aliases.size()
+                                +"\n\nSaved: "+locationText(e.lat,e.lon)+"\nNew: "+locationText(point.getLatitude(),point.getLongitude())
+                                +"\n\nThis updates that record and its aliases for future deliveries. Other records, even at the same coordinates, are unchanged."
+                                +"\nA verified permanent backup will be made before the edit. Route undo does not undo this database change.";
+                            if(Math.abs(stop.getDouble("lat")-e.lat)>0.00001||Math.abs(stop.getDouble("lon")-e.lon)>0.00001)
+                                message+="\n\nNote: the current route marker differs from the saved database location.";
+                            new android.app.AlertDialog.Builder(this).setTitle("Update Known Good — LIVE PRODUCTION")
+                                .setMessage(message).setView(move).setNegativeButton("Cancel",null)
+                                .setPositiveButton("Save",(d,w)->saveKnownAddress(expected,index,address,e,point,move.isChecked())).show();
+                        }catch(Exception ex){editError(ex);}
+                    });
+                }catch(Exception ex){runOnUiThread(()->{wait.dismiss();if(!isFinishing()&&!isDestroyed())showKnownAddressError("Cannot read the production database",ex);});}
+            },"known-good-lookup").start();
+        }catch(Exception e){showKnownAddressError("Cannot prepare the database update",e);}
     }
-    private void updateKnownAddress(String key,String coords)throws Exception{
-        java.io.File file=knownAddressFile();
-        byte[] original=java.nio.file.Files.readAllBytes(file.toPath());
-        String raw=new String(original,StandardCharsets.UTF_8);
-        java.util.regex.Matcher lines=java.util.regex.Pattern.compile("([^\\r\\n]*)(\\r\\n|\\n|\\r|$)").matcher(raw);
-        StringBuilder updated=new StringBuilder();int count=0;
-        while(lines.find()){
-            String line=lines.group(1);String[] fields=line.split("¥",-1);
-            if(fields.length==3&&fields[0].trim().equals(key)){line=fields[0]+"¥"+coords+"¥"+fields[2];count++;}
-            updated.append(line).append(lines.group(2));
-        }
-        if(count==0)throw new Exception("Address no longer found; database unchanged");
-        java.io.File backup=new java.io.File(file.getParentFile(),file.getName()+".office-backup");
-        writeAddressAtomic(backup,original);
-        if(!java.util.Arrays.equals(original,java.nio.file.Files.readAllBytes(file.toPath())))throw new Exception("Address database changed; retry after Tasker finishes");
-        byte[] replacement=updated.toString().getBytes(StandardCharsets.UTF_8);
-        writeAddressAtomic(file,replacement);
-        if(!java.util.Arrays.equals(replacement,java.nio.file.Files.readAllBytes(file.toPath())))throw new Exception("Address update verification failed; check backup");
-        logDebug("KNOWN ADDRESS UPDATED "+key+" "+coords+" records="+count);
+    private void showKnownAddressError(String title,Exception e){
+        logDebug("KNOWN GOOD ERROR "+e);
+        new android.app.AlertDialog.Builder(this).setTitle(title).setMessage((e.getMessage()==null?e.toString():e.getMessage())
+            +"\n\nUse Change marker location for a route-only correction. Check the live database before retrying a failed permanent save.")
+            .setPositiveButton("OK",null).show();
     }
-    private void writeAddressAtomic(java.io.File file,byte[] bytes)throws Exception{
-        java.io.File temp=java.io.File.createTempFile("known-address-",".tmp",file.getParentFile());
+    private void saveKnownAddress(JSONObject expected,int index,String address,ProductionLocationStore.Entry entry,LatLng point,boolean move){
         try{
-            try(java.io.FileOutputStream out=new java.io.FileOutputStream(temp)){out.write(bytes);out.getFD().sync();}
-            android.system.Os.rename(temp.getAbsolutePath(),file.getAbsolutePath());
-        }finally{if(temp.exists())temp.delete();}
+            if(expected!=deliveryRoute)throw new Exception("Route changed; reopen delivery options");
+            currentForEdit(expected);
+            String routeName=expected.optString("list_name",expected.optString("route"));
+            android.app.ProgressDialog wait=android.app.ProgressDialog.show(this,"Saving known-good location","Verifying permanent backup and saving one record…",true,false);
+            new Thread(()->{
+                try{
+                    // Re-read the saved route before the database write; the DB transaction independently rechecks identity.
+                    currentForEdit(expected);
+                    ProductionLocationStore.Saved saved=ProductionLocationStore.relocate(address,entry,point.getLatitude(),point.getLongitude(),routeName,index+1);
+                    runOnUiThread(()->{
+                        wait.dismiss();
+                        logDebug("PRODUCTION KNOWN GOOD #"+saved.id+" "+(saved.changed?"UPDATED":"ALREADY SAVED")+" "+locationText(point.getLatitude(),point.getLongitude()));
+                        if(isFinishing()||isDestroyed())return;
+                        boolean moved=false;
+                        if(move&&expected==deliveryRoute)moved=modifyStop(expected,index,"location",null,point,0);
+                        String message=saved.changed?"Production database updated: #"+saved.id+"\n"+entry.address+"\nVerified backup and edit history saved.":"Coordinates already match known-good #"+saved.id+". No database write was needed.";
+                        if(move)message+=moved?"\n\nCurrent delivery marker updated.":"\n\nDatabase result retained, but the current route marker was not updated. Reopen the route and use Change marker location.";
+                        else message+="\n\nCurrent route marker left unchanged.";
+                        new android.app.AlertDialog.Builder(this).setTitle(saved.changed?"Known-good location saved":"Known-good location unchanged")
+                            .setMessage(message).setPositiveButton("OK",null).show();
+                    });
+                }catch(Exception ex){runOnUiThread(()->{wait.dismiss();if(!isFinishing()&&!isDestroyed())showKnownAddressError("Production save not confirmed",ex);});}
+            },"known-good-save").start();
+        }catch(Exception e){showKnownAddressError("Cannot save the production correction",e);}
     }
-    private void modifyStop(JSONObject expected,int index,String action,String address,LatLng point,int target){
+    private boolean modifyStop(JSONObject expected,int index,String action,String address,LatLng point,int target){
         try{
             JSONObject route=currentForEdit(expected);rememberEdit(route);
             JSONArray old=route.getJSONArray("stops"),stops=new JSONArray();JSONObject s=old.getJSONObject(index);
@@ -680,7 +690,8 @@ public class MainActivity extends Activity {
                 JSONArray legs=activeDraftLegs(route,stops);
                 saveEdited(route,stops,next,legs,null);
             }else saveEdited(route,stops,next);
-        }catch(Exception e){editError(e);}
+            return true;
+        }catch(Exception e){editError(e);return false;}
     }
     private JSONObject moveOriginal;
     private JSONArray moveStops;
