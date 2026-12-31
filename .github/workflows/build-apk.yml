@@ -2,7 +2,7 @@ name: Build MapLibre Office Builder (persistent signing)
 on:
   workflow_dispatch:
   push:
-    branches: [main, office-production-location-v0143, office-keyboard-wake-v0144]
+    branches: [main, office-production-location-v0143, office-keyboard-wake-v0144, office-coordinate-export-v0145]
     paths:
       - 'app/**'
       - '*.gradle'
@@ -25,6 +25,11 @@ jobs:
           mkdir -p /tmp/office-identity-test
           javac -d /tmp/office-identity-test app/src/main/java/com/routeviewer/maplibre/OfficeKnownGoodIdentity.java tests/office/IdentityTest.java
           java -cp /tmp/office-identity-test com.routeviewer.maplibre.IdentityTest
+      - name: Test final coordinate export
+        run: |
+          mkdir -p /tmp/office-export-test
+          javac -d /tmp/office-export-test app/src/main/java/com/routeviewer/maplibre/OfficeExportCoordinates.java tests/office/ExportCoordinatesTest.java
+          java -cp /tmp/office-export-test com.routeviewer.maplibre.ExportCoordinatesTest
       - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

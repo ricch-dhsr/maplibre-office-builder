@@ -1157,8 +1157,9 @@ public class MainActivity extends Activity {
                 seen[index]=true;
                 String address=stop.getString("address");
                 if(address.trim().isEmpty()||address.contains("\n")||address.contains("\r"))throw new Exception("Invalid address at stop "+(i+1));
+                OfficeExportCoordinates.Stop exported=OfficeExportCoordinates.forStop(address,stop.getDouble("lat"),stop.getDouble("lon"));
                 if(ticketCount>0){order.append(',');addresses.append('\n');}
-                order.append(index);addresses.append(address);ticketCount++;
+                order.append(index);addresses.append(exported.address);ticketCount++;
             }
             if(ticketCount!=count)throw new Exception("Original ticket count changed; load original route again");
             final int addedCount=old.length()-ticketCount;
@@ -1185,7 +1186,19 @@ public class MainActivity extends Activity {
                     }
                     for(String key:new String[]{"edit_history","office_stops","original_legs","original_provider","original_stop_count"})result.remove(key);
                     JSONArray stops=result.getJSONArray("stops");
-                    for(int i=0;i<stops.length();i++){JSONObject stop=stops.getJSONObject(i);for(String key:new String[]{"added","edited","relocated","original_index"})stop.remove(key);}
+                    // Only the final export copy is rounded; routing and the live route retain full precision.
+                    StringBuilder exportedAddresses=new StringBuilder();
+                    for(int i=0;i<stops.length();i++){
+                        JSONObject stop=stops.getJSONObject(i);
+                        OfficeExportCoordinates.Stop exported=OfficeExportCoordinates.forStop(stop.getString("address"),stop.getDouble("lat"),stop.getDouble("lon"));
+                        if(!stop.optBoolean("added")){
+                            if(exportedAddresses.length()>0)exportedAddresses.append('\n');
+                            exportedAddresses.append(exported.address);
+                        }
+                        stop.put("address",exported.address).put("lat",exported.lat).put("lon",exported.lon);
+                        for(String key:new String[]{"added","edited","relocated","original_index"})stop.remove(key);
+                    }
+                    if(!addressList.equals(exportedAddresses.toString()))throw new Exception("Final ticket address sequence changed during export");
                     updateRouteSummary(result);
                     if(!completeGeometry(result.getJSONArray("legs")))throw new Exception("Incomplete route geometry");
                     final String raw=result.toString();final JSONObject finished=RouteInstaller.validate(raw);
