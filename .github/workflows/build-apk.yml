@@ -2,7 +2,7 @@ name: Build MapLibre Office Builder (persistent signing)
 on:
   workflow_dispatch:
   push:
-    branches: [main, office-production-location-v0143, office-keyboard-wake-v0144, office-coordinate-export-v0145]
+    branches: [main, office-production-location-v0143, office-keyboard-wake-v0144, office-coordinate-export-v0145, office-operator-authority-v0146]
     paths:
       - 'app/**'
       - '*.gradle'
