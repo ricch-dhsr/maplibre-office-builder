@@ -53,9 +53,10 @@ final class ProductionLocationStore {
     }
     private static void require(boolean ok,String reason) throws Exception {if(!ok)throw new Exception(reason);}
     static void validateCoordinates(double lat,double lon) throws Exception {
-        require(Double.isFinite(lat)&&Double.isFinite(lon)&&lat>=41&&lat<=44&&lon>=-74&&lon<=-69,
-                "Selected location is outside the supported service region");
+        require(Double.isFinite(lat)&&Double.isFinite(lon)&&lat>=-90&&lat<=90&&lon>=-180&&lon<=180,
+                "Invalid geographic coordinates");
     }
+    static boolean outsideServiceRegion(double lat,double lon){return lat<41||lat>43||lon< -74||lon> -69;}
     private static String now(String pattern){return new SimpleDateFormat(pattern,Locale.US).format(new Date());}
     private static String ident(String s){return "\""+s.replace("\"","\"\"")+"\"";}
     private static String scalar(SQLiteDatabase db,String q,String... args) throws Exception {
@@ -216,8 +217,9 @@ final class ProductionLocationStore {
         require(result.isFile()&&manifest.isFile()&&noSidecars(result)&&digest.equals(sha(result)),"Permanent backup verification failed");
         return new Backup(result,manifest,digest,full,schema,counts);
     }
-    static synchronized Saved relocate(String address,Entry confirmed,double lat,double lon,String routeName,int stopIndex) throws Exception {
+    static synchronized Saved relocate(String address,Entry confirmed,double lat,double lon,String routeName,int stopIndex,boolean operatorAuthorized) throws Exception {
         validateCoordinates(lat,lon);
+        require(!outsideServiceRegion(lat,lon)||operatorAuthorized,"Outside service region — explicit operator authorization required");
         try(SQLiteDatabase db=open(LIVE,true)){
             Match match=resolve(db,address);
             require(confirmed.same(match.entry),"Known-good identity, aliases or coordinates changed; reopen delivery options");
@@ -240,6 +242,7 @@ final class ProductionLocationStore {
                         .put("backup",backup.file.getName()).put("backup_kind","permanent").put("backup_report",backup.report.getPath())
                         .put("backup_sha256",backup.sha).put("permanent_backup_report",backup.report.getPath()).put("permanent_backup_sha256",backup.sha)
                         .put("before",new JSONArray().put(confirmed.json())).put("after",new JSONArray().put(after.json()));
+                if(outsideServiceRegion(lat,lon))record.put("operator_authorizations",new JSONArray().put("Outside service region: operator confirmed "+lat+", "+lon));
                 db.execSQL("INSERT INTO office_location_history(record) VALUES(?)",new Object[]{record.toString()});
                 verify(db);db.setTransactionSuccessful();
             }finally{db.endTransaction();}
