@@ -9,8 +9,8 @@ android {
         applicationId 'com.routebuilder.office'
         minSdk 26
         targetSdk 28
-        versionCode 46
-        versionName "0.1.45"
+        versionCode 47
+        versionName "0.1.46"
     }
     signingConfigs {
         persistent {
