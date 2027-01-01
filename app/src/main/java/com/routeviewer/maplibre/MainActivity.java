@@ -603,15 +603,17 @@ public class MainActivity extends Activity {
                             if(match.entry==null){routeOnlyKnownAddress(expected,index,address,point,match.reason);return;}
                             ProductionLocationStore.Entry e=match.entry;
                             android.widget.CheckBox move=new android.widget.CheckBox(this);move.setText("Update current delivery marker");move.setChecked(true);
-                            String message="Ticket: "+address+"\nKnown good #"+e.id+": "+e.address+"\nAliases: "+e.aliases.size()
+                            String message="Ticket: "+address+"\nKnown good #"+e.id+": "+e.address+"\nAliases: "+e.aliases.stream().filter(a->!a.equals(e.address)).count()
                                 +"\n\nSaved: "+locationText(e.lat,e.lon)+"\nNew: "+locationText(point.getLatitude(),point.getLongitude())
                                 +"\n\nThis updates that record and its aliases for future deliveries. Other records, even at the same coordinates, are unchanged."
                                 +"\nA verified permanent backup will be made before the edit. Route undo does not undo this database change.";
                             if(Math.abs(stop.getDouble("lat")-e.lat)>0.00001||Math.abs(stop.getDouble("lon")-e.lon)>0.00001)
                                 message+="\n\nNote: the current route marker differs from the saved database location.";
-                            new android.app.AlertDialog.Builder(this).setTitle("Update Known Good — LIVE PRODUCTION")
+                            boolean outside=ProductionLocationStore.outsideServiceRegion(point.getLatitude(),point.getLongitude());
+                            if(outside)message+="\n\nAUTHORIZATION REQUIRED: the selected coordinates are outside the ordinary service region. Confirm this exact delivery point.";
+                            new android.app.AlertDialog.Builder(this).setTitle(outside?"Authorization required — known good":"Update Known Good — LIVE PRODUCTION")
                                 .setMessage(message).setView(move).setNegativeButton("Cancel",null)
-                                .setPositiveButton("Save",(d,w)->saveKnownAddress(expected,index,address,e,point,move.isChecked())).show();
+                                .setPositiveButton(outside?"Override and save":"Save",(d,w)->saveKnownAddress(expected,index,address,e,point,move.isChecked(),outside)).show();
                         }catch(Exception ex){editError(ex);}
                     });
                 }catch(Exception ex){runOnUiThread(()->{wait.dismiss();if(!isFinishing()&&!isDestroyed())showKnownAddressError("Cannot read the production database",ex);});}
@@ -624,7 +626,7 @@ public class MainActivity extends Activity {
             +"\n\nUse Change marker location for a route-only correction. Check the live database before retrying a failed permanent save.")
             .setPositiveButton("OK",null).show();
     }
-    private void saveKnownAddress(JSONObject expected,int index,String address,ProductionLocationStore.Entry entry,LatLng point,boolean move){
+    private void saveKnownAddress(JSONObject expected,int index,String address,ProductionLocationStore.Entry entry,LatLng point,boolean move,boolean operatorAuthorized){
         try{
             if(expected!=deliveryRoute)throw new Exception("Route changed; reopen delivery options");
             currentForEdit(expected);
@@ -634,7 +636,7 @@ public class MainActivity extends Activity {
                 try{
                     // Re-read the saved route before the database write; the DB transaction independently rechecks identity.
                     currentForEdit(expected);
-                    ProductionLocationStore.Saved saved=ProductionLocationStore.relocate(address,entry,point.getLatitude(),point.getLongitude(),routeName,index+1);
+                    ProductionLocationStore.Saved saved=ProductionLocationStore.relocate(address,entry,point.getLatitude(),point.getLongitude(),routeName,index+1,operatorAuthorized);
                     runOnUiThread(()->{
                         wait.dismiss();
                         logDebug("PRODUCTION KNOWN GOOD #"+saved.id+" "+(saved.changed?"UPDATED":"ALREADY SAVED")+" "+locationText(point.getLatitude(),point.getLongitude()));
